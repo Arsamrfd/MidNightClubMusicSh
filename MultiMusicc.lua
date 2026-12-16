@@ -1,9 +1,19 @@
 --[[
 CarMusic v0.6 — CSP *online script* for Assetto Corsa (server-delivered)
 
-v0.5 / v0.6 (the music / network engine is unchanged; v0.6 adds the link + song resolver):
-  - play anything: /play <song name> searches a free catalogue (Audius); /play <link> also works with share links
-    (Dropbox, Google Drive, GitHub) and web pages that contain an audio file. See CFG.enableSearch / CFG.resolvePages.
+v0.6 (sound + in-world effects. The network message is unchanged, so v0.5 and v0.6 players hear each other):
+  - COCKPIT / OUTSIDE MIX: music is at full level when your camera is inside the car that plays it
+    (cockpit or dash camera) and quieter when you are outside (chase / bonnet / bumper / free camera).
+    Other cars' music is also muffled by YOUR cabin while you sit in your cockpit.
+    Levels change smoothly when you switch camera (no pops). Both levels are in Settings > 3D SOUND.
+  - 3D POSITION: every song is played from the position of its car through the game's 3D audio
+    (FMOD): you hear it left / right / behind you, it follows the car as it drives past and it reacts to
+    tunnel reverb. If a PC can not do it, that stream silently falls back to the old plain stereo.
+  - IN-WORLD EFFECT: sound rings on the ground around a car that plays music, and the song name floating
+    above it when you are close. (The rings pulse at a fixed rhythm, they do NOT read the real audio.)
+  - Settings > 3D SOUND has switches for all of it. Defaults: everything on.
+
+v0.5 (UI only, the music / network code is unchanged):
   - header: Iran Midnight Club logo + "IranMidNightClub" title (PANEL_TITLE / PANEL_SUBTITLE near the top of the UI code)
   - default theme "Midnight Club" (blue + white like the server logo) + 4 other themes
   - bigger link box with a clear button and live link check
@@ -77,12 +87,19 @@ local CFG = {
   maxUrlLength    = 155,  -- chars (network message limit is 175 bytes total; keep string(160) below in sync)
   allowedHosts    = {},   -- {} = any host. e.g. { 'cdn.myserver.com', 'files.catbox.moe' }
   blockPrivateHosts = true, -- v0.2: refuse localhost / LAN IPs (stops people poking your router via a "song" link)
-  -- v0.6: "play anything"
-  enableSearch    = true,  -- /play <song name> searches a free music catalogue and plays the first result
-  resolvePages    = true,  -- /play <web page link> looks for the audio file inside the page (before: direct links only)
-  searchApi       = 'https://api.audius.co', -- catalogue used by the song search (Audius: open API, full-length tracks)
-  searchApp       = 'IranMidNightClub',      -- app name sent to the catalogue: letters and digits only
   debug           = false, -- verbose logging into the CSP log
+
+  -- v0.6: 3D sound + cockpit / outside mix
+  spatialMin      = 6,    -- m : inside this distance the 3D engine does not fade the music and the panning is soft;
+                          --     beyond it the game fades it naturally (like every other sound in the game)
+  edgeFadeFrom    = 0.6,  -- (3D mode) our own fade-out starts at this part of the hearing distance and reaches 0 at 100 %
+  emitHeight      = 0.6,  -- m : the music comes from this high above the car's origin
+  doppler         = 0,    -- 0 = off. 0.3 .. 1 = pitch shift when cars drive past (EXPERIMENTAL, not tested in game)
+  envSmooth       = 5,    -- how fast levels follow a camera change (higher = faster)
+  defOutside      = 70,   -- % : default "outside volume" (inside the playing car is always 100 %)
+  defCabin        = 45,   -- % : default "cabin muffles other cars" while you sit in your own cockpit
+  fxRange         = 70,   -- m : sound rings are drawn up to this distance
+  labelRange      = 30,   -- m : the song name above a car is shown inside this distance
 }
 
 -- ───────────────────────────── state ─────────────────────────────
@@ -96,16 +113,27 @@ local now = 0           -- script clock in seconds
 local heartbeatTimer = 0
 local lastPlayAt = -10
 local resumeUrl, resumePos = nil, nil  -- v0.3: where Stop left off, so Play can resume
-local resumeName = nil                 -- v0.6: nice name of the paused song (search results have one)
-local RES = { token = 0, busy = false, deadline = 0, label = '', lastAt = -10, input = '' } -- v0.6: link / search resolver state
 local musicEvent        -- assigned below (ac.OnlineEvent send function)
 
 -- v0.2: UI state + persistent settings (volume and last link survive restarts)
 local store = nil
-pcall(function() store = ac.storage({ volume = 100, lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600 }) end)
+pcall(function() store = ac.storage({ volume = 100, lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600,
+  mix = 1, spatial = 1, worldFx = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin }) end)
 local masterVolume = ((store and tonumber(store.volume)) or 100) / 100
 local hearDist = math.max(CFG.minHear, math.min(CFG.maxHear, (store and tonumber(store.hearDist)) or CFG.hearDistance))
 local notifyNearby = not (store and tonumber(store.notify) == 0) -- v0.4: message when a nearby car starts music
+
+-- v0.6: 3D sound settings + live camera state (one table = one local variable)
+local SND = {
+  mix     = not (store and tonumber(store.mix) == 0),      -- cockpit louder / outside quieter
+  spatial = not (store and tonumber(store.spatial) == 0),  -- real 3D position (left / right, tunnels)
+  fx      = not (store and tonumber(store.worldFx) == 0),  -- rings + song name above cars
+  outside = math.max(0.3, math.min(1, ((store and tonumber(store.outLevel)) or CFG.defOutside) / 100)),
+  cabin   = math.max(0, math.min(0.8, ((store and tonumber(store.cabin)) or CFG.defCabin) / 100)),
+  camCar  = nil,   -- index of the car whose cabin the camera is in right now (nil = camera is outside)
+  threeD  = true,  -- set to false when we found out that 3D players can not be positioned on this PC
+  fail3D  = 0,
+}
 local panelOpen = false
 local uiText = (store and type(store.lastUrl) == 'string') and store.lastUrl or ''
 local uiMsg, uiMsgT = '', -100
@@ -206,6 +234,51 @@ local function listenerPosition()
   return ac.getCar(0).position
 end
 
+-- v0.6: is the camera inside a cabin? (cockpit camera or dash camera of the focused car)
+local function updateCamState()
+  local ok, inside = pcall(function()
+    local sim = ac.getSim()
+    local m = sim.cameraMode
+    if m == ac.CameraMode.Cockpit or (m == ac.CameraMode.Drivable and sim.driveableCameraMode == ac.DrivableCamera.Dash) then
+      local f = sim.focusedCar
+      return (f and f >= 0) and f or 0
+    end
+    return false
+  end)
+  if ok then
+    SND.camCar = inside or nil
+  else -- those sim fields are missing on this CSP version: guess from the distance to our own car
+    local okG, near = pcall(function() return ac.getCar(0).position:closerToThan(listenerPosition(), 1.6) end)
+    SND.camCar = (okG and near) and 0 or nil
+  end
+end
+
+-- v0.6: level for the music of car `idx` that depends on where the camera is
+--   camera inside the car that plays  -> 1 (full)
+--   camera inside ANOTHER car         -> 1 - cabin muffling (your cabin blocks the other car's stereo)
+--   camera outside every car          -> outside volume
+local function envTarget(idx)
+  if not SND.mix then return 1 end
+  local cc = SND.camCar
+  if cc == nil then return SND.outside end
+  if cc == idx then return 1 end
+  return 1 - SND.cabin
+end
+
+-- v0.6: distance fade used in 3D mode. The game's 3D engine already makes far cars quieter
+-- (min distance CFG.spatialMin), we only add a smooth fade-out near the hearing distance.
+local function edgeGain(d)
+  local from = hearDist * CFG.edgeFadeFrom
+  if d <= from then return 1 end
+  if d >= hearDist then return 0 end
+  local k = 1 - (d - from) / (hearDist - from)
+  return k * k * (3 - 2 * k)
+end
+
+local function saveSnd(key, value)
+  if store then pcall(function() store[key] = value end) end
+end
+
 local function distanceVolume(d)
   local full = math.min(CFG.fullVolumeDist, hearDist * 0.4)
   if d <= full then return 1 end
@@ -258,6 +331,7 @@ local function destroyPlayer(s)
     needGC = true
   end
   s.player, s.loaded, s.seeked, s.vol = nil, false, false, nil
+  s.audio, s.spatialOK, s.want3D, s.env = nil, false, false, nil -- v0.6
 end
 
 local function dropStream(idx)
@@ -275,19 +349,59 @@ local function registerFail(s)
   if s.owner or s.fails >= CFG.maxRetries then s.dead = true end
 end
 
+-- v0.6: three = true -> 3D player (the game's audio engine places it in the world)
+local function makePlayer(url, three)
+  local pl
+  if three then
+    pl = ui.MediaPlayer(url, { use3D = true, reverbResponse = true, minDistance = CFG.spatialMin, dopplerEffect = CFG.doppler })
+  else
+    pl = ui.MediaPlayer(url)
+  end
+  pl:setAutoPlay(true)
+  pl:setVolume(0)
+  return pl
+end
+
 local function createPlayer(s)
-  local ok, p = pcall(function()
-    local pl = ui.MediaPlayer(s.url)
-    pl:setAutoPlay(true)
-    pl:setVolume(0)
-    return pl
-  end)
+  local three = SND.spatial and SND.threeD and not s.no3D
+  local ok, p = pcall(makePlayer, s.url, three)
+  if not ok and three then -- 3D not supported: plain stereo instead of no music
+    log('3D player failed, using plain stereo:', p)
+    s.no3D, three = true, false
+    ok, p = pcall(makePlayer, s.url, false)
+  end
   if not ok or not p then
     log('could not create MediaPlayer:', p)
     registerFail(s)
     return
   end
   s.player, s.loaded, s.seeked, s.vol, s.createdAt, s.status = p, false, false, nil, now, 'loading'
+  s.want3D, s.spatialOK, s.audio = three, false, nil
+end
+
+-- v0.6: switching 3D on / off needs fresh players (the mode is chosen when a player is created)
+local function recreatePlayers()
+  SND.threeD, SND.fail3D = true, 0
+  for _, s in pairs(streams) do
+    s.no3D = nil
+    destroyPlayer(s) -- the main loop creates them again on the next frame
+  end
+end
+
+-- v0.6: keep the 3D sound of a stream on its car. Returns true while that works.
+local EMIT_POS, EMIT_ZERO = vec3(), vec3()
+local function placeEmitter(s, c)
+  local a = s.audio
+  if not a then
+    local okA, ev = pcall(rawCall, s.player, 'audio')
+    if not okA or not ev then return false end
+    a, s.audio = ev, ev
+  end
+  local okP = pcall(function()
+    c.position:addScaled(c.up, CFG.emitHeight, EMIT_POS)
+    a:setPosition(EMIT_POS, c.look, c.up, CFG.doppler > 0 and c.velocity or EMIT_ZERO)
+  end)
+  return okP
 end
 
 -- ───────────────────────────── own music (sending side) ─────────────────────────────
@@ -308,31 +422,28 @@ local function stopOwn(silent)
   if not silent then notify('Music stopped.') end
 end
 
-local function startOwn(url, offset, name)
+local function startOwn(url, offset)
   if now - lastPlayAt < 1 then return end
   lastPlayAt = now
   offset = offset or 0
   dropStream(0)
   resumeUrl, resumePos = nil, nil
-  streams[0] = { url = url, base = offset, t0 = now, owner = true, idx = 0, startOffset = offset, name = name }
+  streams[0] = { url = url, base = offset, t0 = now, owner = true, idx = 0, startOffset = offset }
   heartbeatTimer = 0
   sendState()
-  notify(offset > 2 and ('Resuming at ' .. fmtTime(offset) .. '...') or (name and ('Loading: ' .. name) or 'Loading music... (Stop pauses, Play resumes)'))
+  notify(offset > 2 and ('Resuming at ' .. fmtTime(offset) .. '...') or 'Loading music... (Stop pauses, Play resumes)')
 end
 
 -- v0.3: Stop = pause. Listeners are told to stop, we remember the position.
 local function pauseOwn()
-  local wasSearching = RES.busy
-  if wasSearching then RES.token, RES.busy = RES.token + 1, false end -- Stop also cancels a search that is still running
   local s = streams[0]
-  if wasSearching and not (s and s.owner) then notify('Search cancelled.') return end
   if not (s and s.owner) then
     notify(resumeUrl and 'Already stopped. Press Play to resume.' or 'Nothing is playing.')
     return
   end
   local url, pos = s.url, streamPosition(s)
   stopOwn(true)
-  resumeUrl, resumePos, resumeName = url, pos, s.name
+  resumeUrl, resumePos = url, pos
   notify('Stopped at ' .. fmtTime(pos) .. '. Press Play to resume.')
 end
 
@@ -349,312 +460,15 @@ local function seekOwn(t)
 end
 
 -- v0.3: Play button / /play: same link as the one we stopped -> resume, otherwise start from 0
-local function playLink(url, name)
+local function playLink(url)
   local own = streams[0]
   if own and own.url == url then notify('Already playing this link.') return end
   local offset = (resumeUrl == url and resumePos) or 0
-  startOwn(url, offset, name or (resumeUrl == url and resumeName) or nil)
-end
-
--- ───────────────────────────── v0.6: play anything (share links, web pages, song names) ─────────────────────────────
--- /play and the Play button give the typed text to playInput(). It works out what it is:
---   * a song name (no "http")            -> search the free Audius catalogue, play the first full-length result
---   * Dropbox / Google Drive / GitHub    -> turned into a direct file link
---   * YouTube / Spotify / SoundCloud ... -> refused with an explanation (they have no downloadable audio file)
---   * a link ending in .mp3 / .m4a ...   -> played as before
---   * any other link                     -> its headers are checked first: audio -> played, web page -> the audio file
---                                           inside the page is looked for, anything unclear -> played directly (old behaviour)
--- Every link that comes out of this goes through validUrl() again (same safety rules as a typed link).
--- Nothing here changes how music is shared: the final link is sent to the other players like any other link.
-local AUDIO_EXTS = { 'mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma' }
-local AUDIO_EXT_SET = {}
-for _, e in ipairs(AUDIO_EXTS) do AUDIO_EXT_SET[e] = true end
-local UA = 'Mozilla/5.0 (compatible; IranMidNightClubMusic/1.0)'
-
--- sites that never give out an audio file (and where taking it would break their terms)
-local BLOCKED_SITES = { 'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'spotify.com', 'soundcloud.com', 'music.apple.com',
-  'deezer.com', 'tidal.com', 'tiktok.com', 'twitch.tv', 'instagram.com', 'facebook.com' }
-
-local function hostOf(url)
-  local auth = url:lower():match('^https?://([^/%?#]*)')
-  return auth and auth:match('^([^:]+)') or nil
-end
-
-local function isBlockedSite(url)
-  local host = hostOf(url)
-  if not host then return false end
-  for _, h in ipairs(BLOCKED_SITES) do
-    if host == h or host:sub(-(#h + 1)) == '.' .. h then return true end
-  end
-  return false
-end
-
-local function hasAudioExt(url)
-  local path = (url:gsub('[%?#].*$', ''))
-  local ext = path:match('%.(%w+)$')
-  return ext ~= nil and AUDIO_EXT_SET[ext:lower()] == true
-end
-
--- Dropbox / Google Drive / GitHub "share" links -> direct file links. Returns nil when the link is not one of them.
-local function normalizeShareLink(url)
-  local host = hostOf(url)
-  if not host then return nil end
-  if host == 'dropbox.com' or host == 'www.dropbox.com' or host == 'dl.dropbox.com' then
-    local base = url:match('^(https?://[^%?#]+)')
-    local rlkey = url:match('[%?&]rlkey=([%w_%-]+)')
-    return base .. '?' .. (rlkey and ('rlkey=' .. rlkey .. '&') or '') .. 'dl=1'
-  elseif host == 'drive.google.com' or host == 'docs.google.com' then
-    local id = url:match('/file/d/([%w_%-]+)') or url:match('[%?&]id=([%w_%-]+)')
-    if id then return 'https://drive.google.com/uc?export=download&id=' .. id end
-  elseif host == 'github.com' or host == 'www.github.com' then
-    local user, repo, rest = url:match('^https?://[^/]+/([^/]+)/([^/]+)/blob/([^%?#]+)')
-    if user then return 'https://raw.githubusercontent.com/' .. user .. '/' .. repo .. '/' .. rest end
-  end
-  return nil
-end
-
-local function urlEncode(s)
-  return (s:gsub('[^%w%-_%.~]', function(c) return string.format('%%%02X', c:byte()) end))
-end
-
-local function cutUtf8(s, maxBytes)
-  if #s <= maxBytes then return s end
-  s = s:sub(1, maxBytes)
-  return (s:gsub('[\192-\255][\128-\191]*$', ''))
-end
-
-local function cleanName(s)
-  s = tostring(s or ''):gsub('[%c]', ' '):gsub('%s+', ' '):gsub('^%s+', ''):gsub('%s+$', '')
-  return cutUtf8(s, 60)
-end
-
--- "&amp;" / "\/" / "\u0026" -> normal characters (for links found inside HTML or JSON)
-local function cleanRef(s)
-  s = s:gsub('\\u0026', '&'):gsub('\\u002[fF]', '/'):gsub('\\/', '/')
-  s = s:gsub('&amp;', '&'):gsub('&#38;', '&'):gsub('&#x2[fF];', '/'):gsub('&#47;', '/')
-  s = s:gsub('^%s+', ''):gsub('%s+$', '')
-  return (s:gsub('^[%a%-:]+=', ''))
-end
-
--- "/a/b/../c/./d" -> "/a/c/d"  (a downloader may not tidy these up on its own)
-local function removeDotSegments(path)
-  path = path:gsub('/%./', '/')
-  while true do
-    local n
-    path, n = path:gsub('/[^/]+/%.%./', '/', 1)
-    if n == 0 then break end
-  end
-  path = path:gsub('^/%.%./', '/'):gsub('/%.$', '/')
-  return path
-end
-
-local function absoluteUrl(ref, base)
-  if ref == '' or ref:find('^data:') or ref:find('^javascript:') or ref:find('^#') or ref:find('^mailto:') then return nil end
-  if ref:lower():find('^https?://') then return ref end
-  local scheme, origin, path = base:match('^(https?)://([^/%?#]*)([^%?#]*)')
-  if not scheme then return nil end
-  if ref:sub(1, 2) == '//' then return scheme .. ':' .. ref end
-  local refPath, refRest = ref:match('^([^%?#]*)(.*)$')
-  if refPath:sub(1, 1) ~= '/' then refPath = (path:match('^(.*/)') or '/') .. refPath end
-  return scheme .. '://' .. origin .. removeDotSegments(refPath) .. refRest
-end
-
--- all audio file links found in a web page, best guesses first
-local function extractAudioLinks(html, base)
-  local out, seen = {}, {}
-  local function add(ref)
-    if not ref then return end
-    local u = absoluteUrl(cleanRef(ref), base)
-    if u and not seen[u] then seen[u] = true out[#out + 1] = u end
-  end
-  if #html > 1500000 then html = html:sub(1, 1500000) end
-  -- 1) <meta property="og:audio" content="..."> and friends
-  for tag in html:gmatch('<[Mm][Ee][Tt][Aa][^>]*>') do
-    local key = (tag:match('[Pp][Rr][Oo][Pp][Ee][Rr][Tt][Yy]%s*=%s*["\']([^"\']+)["\']')
-      or tag:match('[Nn][Aa][Mm][Ee]%s*=%s*["\']([^"\']+)["\']') or ''):lower()
-    if key == 'og:audio' or key == 'og:audio:url' or key == 'og:audio:secure_url' or key == 'twitter:player:stream' then
-      add(tag:match('[Cc][Oo][Nn][Tt][Ee][Nn][Tt]%s*=%s*["\']([^"\']+)["\']'))
-    end
-  end
-  -- 2) <audio src> and <source src type="audio/...">
-  for name, attrs in html:gmatch('<(%a+)([^>]*)>') do
-    local n = name:lower()
-    if n == 'audio' or n == 'source' then
-      local ref = attrs:match('[Ss][Rr][Cc]%s*=%s*["\']([^"\']+)["\']')
-      if ref then
-        local typ = (attrs:match('[Tt][Yy][Pp][Ee]%s*=%s*["\']([^"\']+)["\']') or ''):lower()
-        if n == 'audio' or typ:find('^audio') or hasAudioExt(ref) then add(ref) end
-      end
-    end
-  end
-  -- 3) JSON-LD / player configs: "contentUrl": "...mp3"
-  for ref in html:gmatch('["\']contentUrl["\']%s*:%s*["\']([^"\']+)["\']') do
-    if hasAudioExt(cleanRef(ref)) then add(ref) end
-  end
-  -- 4) anything that looks like a link to an audio file, in page order
-  local lower, found = html:lower(), {}
-  for _, ext in ipairs(AUDIO_EXTS) do
-    local init = 1
-    while true do
-      local s, e = lower:find('%.' .. ext, init)
-      if not s then break end
-      init = e + 1
-      local nextc = html:sub(e + 1, e + 1)
-      if nextc == '' or nextc:find('[%?"\'<>%s\\%)#&;,]') then
-        local a = s
-        while a > 1 and not html:sub(a - 1, a - 1):find('["\'<>%s%(,]') do a = a - 1 end
-        local b = e
-        while b < #html and not html:sub(b + 1, b + 1):find('["\'<>%s\\%)]') do b = b + 1 end
-        if b - a < 600 then found[#found + 1] = { a, html:sub(a, b) } end
-      end
-    end
-  end
-  table.sort(found, function(x, y) return x[1] < y[1] end)
-  for i = 1, #found do add(found[i][2]) end
-  return out
-end
-
-local function pageTitle(html)
-  local t = html:match('<[Tt][Ii][Tt][Ll][Ee][^>]*>(.-)</[Tt][Ii][Tt][Ll][Ee]>')
-  if not t then return nil end
-  t = t:gsub('&amp;', '&'):gsub('&quot;', '"'):gsub('&#39;', "'"):gsub('&lt;', '<'):gsub('&gt;', '>')
-  t = cleanName(t)
-  return t ~= '' and t or nil
-end
-
-local function resolveDone(token, ok, url, name, message)
-  if token ~= RES.token then return end -- an old request that was replaced / cancelled / timed out: ignore its answer
-  RES.busy = false
-  if not ok then notify(message) return end
-  if not validUrl(url) then notify('Link rejected: ' .. urlProblem(url)) return end
-  if store then pcall(function() store.lastUrl = cutUtf8(RES.input, 150) end) end
-  playLink(url, name)
-end
-
--- web.request wrapper: never throws, always answers exactly once through cb(err, response)
-local function webRequest(method, url, headers, cb)
-  if type(web) ~= 'table' or type(web.request) ~= 'function' then cb('web requests are not available') return end
-  local answered = false
-  local function once(err, response) if answered then return end answered = true cb(err, response) end
-  local ok, e = pcall(web.request, method, url, headers, once)
-  if not ok then once(tostring(e)) end
-end
-
--- run fn(err, response) for a request, and turn any error inside it into a normal "failed" answer
-local function guarded(token, failMessage, fn)
-  return function(err, response)
-    if token ~= RES.token then return end
-    local ok, e = pcall(fn, err, response)
-    if not ok then
-      ac.log('[CarMusic] resolver error: ' .. tostring(e))
-      resolveDone(token, false, nil, nil, failMessage)
-    end
-  end
-end
-
-local function findInPage(token, url)
-  RES.label = 'Looking for the audio file on that page...'
-  webRequest('GET', url, { ['User-Agent'] = UA, Accept = 'text/html,application/xhtml+xml,*/*;q=0.5' },
-    guarded(token, 'Could not read that page.', function(err, resp)
-      if (err and err ~= '') or not resp or type(resp.body) ~= 'string' then
-        resolveDone(token, false, nil, nil, 'Could not open that page.') return
-      end
-      local links = extractAudioLinks(resp.body, url)
-      for _, l in ipairs(links) do
-        if validUrl(l) then resolveDone(token, true, l, pageTitle(resp.body)) return end
-      end
-      resolveDone(token, false, nil, nil, #links > 0 and 'The audio on that page can not be used (link too long or not allowed).'
-        or 'No audio file found on that page. Try a direct link or a song name.')
-    end))
-end
-
-local function resolveLink(token, url)
-  if isBlockedSite(url) then
-    resolveDone(token, false, nil, nil, 'That site only plays inside its own player. Type the song name instead and I will search for it.') return
-  end
-  local shared = normalizeShareLink(url)
-  if shared then resolveDone(token, true, shared) return end
-  if hasAudioExt(url) or not CFG.resolvePages then resolveDone(token, true, url) return end
-  -- unknown link: look at its headers first (nothing is downloaded), so radio streams still play like before
-  RES.label = 'Checking the link...'
-  webRequest('GET', url, { ['User-Agent'] = UA, [':headers-only'] = true },
-    guarded(token, 'Could not check that link.', function(err, resp)
-      if (err and err ~= '') or type(resp) ~= 'table' or not tonumber(resp.status) then
-        resolveDone(token, true, url) return -- can not tell: play it directly, exactly like v0.5 did
-      end
-      local status = tonumber(resp.status)
-      if status == 404 or status == 410 then resolveDone(token, false, nil, nil, 'That link does not exist any more (HTTP ' .. status .. ').') return end
-      local ct = tostring(resp.headers and resp.headers['content-type'] or ''):lower()
-      local len = tonumber(resp.headers and resp.headers['content-length'] or '') or 0
-      if (ct:find('text/html', 1, true) or ct:find('xhtml', 1, true)) and len < 3000000 then findInPage(token, url) return end
-      resolveDone(token, true, url) -- audio/*, octet-stream, anything else: play directly
-    end))
-end
-
-local function searchSong(token, query)
-  local api = (CFG.searchApi or ''):gsub('/+$', '')
-  local app = tostring(CFG.searchApp or 'CarMusic'):gsub('[^%w]', '')
-  local probe = urlProblem(api .. '/v1/tracks/x/stream')
-  if probe then resolveDone(token, false, nil, nil, 'Song search is not allowed on this server (' .. probe .. ').') return end
-  RES.label = 'Searching for "' .. cutUtf8(query, 30) .. '"...'
-  webRequest('GET', api .. '/v1/tracks/search?query=' .. urlEncode(query) .. '&limit=8&app_name=' .. app,
-    { ['User-Agent'] = UA, Accept = 'application/json' },
-    guarded(token, 'The song search sent an unreadable answer.', function(err, resp)
-      if (err and err ~= '') or type(resp) ~= 'table' or type(resp.body) ~= 'string' then
-        resolveDone(token, false, nil, nil, 'Song search is not reachable right now.') return
-      end
-      local status = tonumber(resp.status) or 0
-      if status ~= 200 then resolveDone(token, false, nil, nil, 'Song search answered with an error (HTTP ' .. status .. ').') return end
-      local list = nil
-      if type(JSON) == 'table' and type(JSON.parse) == 'function' then
-        local okJ, data = pcall(JSON.parse, resp.body)
-        if okJ and type(data) == 'table' and type(data.data) == 'table' then list = data.data end
-      end
-      local id, title, artist
-      if list then
-        for i = 1, #list do
-          local t = list[i]
-          if type(t) == 'table' and (type(t.id) == 'string' or type(t.id) == 'number') and t.is_streamable ~= false
-             and t.is_stream_gated ~= true and not (type(t.access) == 'table' and t.access.stream == false) then
-            id, title = tostring(t.id), t.title
-            artist = type(t.user) == 'table' and t.user.name or nil
-            break
-          end
-        end
-      else -- no JSON library: take the first track from the raw text
-        id = resp.body:match('"id"%s*:%s*"(%w+)"')
-        title = resp.body:match('"title"%s*:%s*"([^"]*)"')
-      end
-      if not id or not id:find('^%w+$') then resolveDone(token, false, nil, nil, 'No song found for "' .. cutUtf8(query, 30) .. '". Try other words.') return end
-      local name = cleanName(title or 'Unknown') .. (artist and artist ~= '' and (' - ' .. cleanName(artist)) or '')
-      resolveDone(token, true, api .. '/v1/tracks/' .. id .. '/stream?app_name=' .. app, cutUtf8(name, 60))
-    end))
-end
-
--- the one entry point: chat /play and the Play button
-local function playInput(text)
-  text = tostring(text or ''):gsub('^%s+', ''):gsub('%s+$', '')
-  if text == '' then notify('Type a song name or paste a link first.') return end
-  if #text > 300 then notify('That text is too long.') return end
-  if RES.busy then notify('Still working on the last request... (Stop cancels it)') return end
-  RES.token = RES.token + 1
-  RES.busy, RES.deadline, RES.input, RES.label = true, now + 20, text, 'Working...'
-  local token = RES.token
-  local isLink = text:lower():find('^https?://') ~= nil
-  if not isLink and text:lower():find('^www%.[^%s]+%.[^%s]+') and not text:find('%s') then text, isLink = 'https://' .. text, true end
-  if isLink then
-    local ok, e = pcall(resolveLink, token, text)
-    if not ok then ac.log('[CarMusic] resolver error: ' .. tostring(e)) resolveDone(token, true, text) end -- never worse than before: try it directly
-  elseif CFG.enableSearch then
-    local ok, e = pcall(searchSong, token, text)
-    if not ok then ac.log('[CarMusic] search error: ' .. tostring(e)) resolveDone(token, false, nil, nil, 'Song search failed.') end
-  else
-    resolveDone(token, false, nil, nil, 'Song search is turned off here. Paste a link instead.')
-  end
+  startOwn(url, offset)
 end
 
 -- ───────────────────────────── per-frame player update ─────────────────────────────
-local function updatePlayer(s, d)
+local function updatePlayer(s, d, c)
   local p = s.player
 
   -- 1) wait until the stream is actually loaded
@@ -717,8 +531,29 @@ local function updatePlayer(s, d)
     end
   end
 
-  -- 4) volume from distance (v0.2: times your gain for this car)
-  local vol = distanceVolume(d) * masterVolume * (carGain[s.idx] or 1)
+  -- 3b) v0.6: put the 3D sound on the car. Until that worked the stream stays silent, so it can never
+  -- be heard "from the wrong place". If it does not work within 3 s, this stream uses plain stereo.
+  if s.want3D and s.loaded then
+    if placeEmitter(s, c) then
+      s.spatialOK = true
+    elseif not s.spatialOK and now - s.loadedAt > 3 then
+      log('3D positioning not available, plain stereo for this stream')
+      SND.fail3D = SND.fail3D + 1
+      if SND.fail3D >= 2 then SND.threeD = false end -- the same on every stream: stop trying
+      s.no3D = true
+      destroyPlayer(s) -- recreated as a plain player on the next frame
+      return
+    end
+  end
+
+  -- 4) volume = distance x your volume x your gain for this car x cockpit / outside level (smoothed)
+  local env = envTarget(s.idx)
+  local dtv = math.min(0.1, now - (s.envT or now))
+  s.envT = now
+  s.env = s.env and (s.env + (env - s.env) * math.min(1, dtv * CFG.envSmooth)) or env
+  local three = s.want3D and s.spatialOK
+  local vol = (three and edgeGain(d) or distanceVolume(d)) * masterVolume * (carGain[s.idx] or 1) * s.env
+  if s.want3D and not s.spatialOK then vol = 0 end
   if math.abs(vol - (s.vol or -1)) > 0.01 then
     s.vol = vol
     call(p, 'setVolume', vol)
@@ -1045,7 +880,6 @@ end
 local function pillState()
   if globalMute then return 'MUTED', T_BAD end
   local own = streams[0]
-  if RES.busy and not own then return 'SEARCHING', T_INFO end
   if own then
     if own.status == 'failed' then return 'FAILED', T_BAD end
     if own.status == 'loading' then return 'LOADING', T_WARN end
@@ -1058,7 +892,6 @@ end
 
 -- nice track name from a link: last path part, url-decoded, no extension, shortened
 local function trackName(url)
-  if url:find('/v1/tracks/%w+/stream') then return 'Audius track' end
   local name = url:gsub('[%?#].*$', ''):match('([^/]+)$') or url
   name = name:gsub('%%(%x%x)', function(h) return string.char(tonumber(h, 16)) end):gsub('%.%w+$', ''):gsub('[_+]', ' ')
   if name == '' then name = 'Unknown track' end
@@ -1187,7 +1020,7 @@ end
 -- ── Music tab
 local function drawMusicTab(own, count)
   if LAY.hints then
-    textRow('Type a song name or paste a link. Everyone near your car hears it.', COL.dim, ui.Font.Small, 16)
+    textRow('Paste a direct audio link. Everyone near your car hears it.', COL.dim, ui.Font.Small, 16)
     gap(4)
   end
 
@@ -1223,7 +1056,7 @@ local function drawMusicTab(own, count)
     cardEnd()
   elseif resumeUrl then
     cardBegin('now', 'NOW PLAYING', 'PAUSED', T_WARN)
-    textRow(resumeName or trackName(resumeUrl), COL.text, nil, 20)
+    textRow(trackName(resumeUrl), COL.text, nil, 20)
     textRow('Stopped at ' .. fmtTime(resumePos) .. ' - press Play to resume', T_WARN.fg, ui.Font.Small, 16)
     cardEnd()
   end
@@ -1253,7 +1086,7 @@ local function drawMusicTab(own, count)
     ui.drawRect(vec2(IX, p.y), vec2(IX + inW, p.y + ih), ACC, 10, ui.CornerFlags.All, 1.5)
   end
   if uiText == '' and not typing then
-    ui.drawTextClipped('Song name or link  (Ctrl+V)', vec2(IX + 15, p.y), vec2(IX + inW - 12, p.y + ih), COL.dim, ALIGN_L, true)
+    ui.drawTextClipped('Paste a direct audio link here  (Ctrl+V)', vec2(IX + 15, p.y), vec2(IX + inW - 12, p.y + ih), COL.dim, ALIGN_L, true)
   end
 
   -- clear (x) button, same height as the box
@@ -1276,23 +1109,34 @@ local function drawMusicTab(own, count)
   local play = button('##cm_play', resumeUrl and not own and 'Resume' or 'Play', IX, bw, 36, 'accent')
   ui.sameLine(0, 0)
   local stop = button('##cm_stop', 'Stop', IX + bw + 8, bw, 36)
-  if play or enter == true then playInput(uiText) end
+  if play or enter == true then
+    local u = (uiText or ''):match('^%s*(.-)%s*$')
+    if validUrl(u) then
+      if store then pcall(function() store.lastUrl = u end) end
+      playLink(u)
+    else
+      notify('Link rejected: ' .. urlProblem(u))
+    end
+  end
   if stop then pauseOwn() end
   gap(2)
   -- live check of what is in the box (only once you stopped typing); otherwise the grey hint
   local trimmed = (uiText or ''):match('^%s*(.-)%s*$')
-  local isLink = trimmed:lower():find('^https?://') ~= nil
-  local prob = (isLink and not typing) and urlProblem(trimmed) or nil
-  if RES.busy then
-    textRow(RES.label, T_INFO.fg, ui.Font.Small, 16)
-  elseif prob then
+  local prob = (trimmed ~= '' and not typing) and urlProblem(trimmed) or nil
+  if prob then
     textRow(prob, T_BAD.fg, ui.Font.Small, 16)
   elseif LAY.hints then
-    textRow('Song name = online search. Links: mp3, Dropbox, Drive, web pages.', COL.dim, ui.Font.Small, 16)
+    textRow('Direct mp3 / aac links or radio streams. YouTube and Spotify links do not work.', COL.dim, ui.Font.Small, 16)
   end
   cardEnd()
 
-  cardBegin('vol', 'VOLUME', globalMute and 'ALL MUTED' or nil, T_BAD)
+  -- v0.6: the badge also shows where the game thinks your camera is (handy to check the cockpit / outside mix)
+  local zone, zoneTone
+  if globalMute then zone, zoneTone = 'ALL MUTED', T_BAD
+  elseif SND.mix then
+    if SND.camCar ~= nil then zone, zoneTone = 'COCKPIT', T_ACC else zone, zoneTone = 'OUTSIDE', T_OFF end
+  end
+  cardBegin('vol', 'VOLUME', zone, zoneTone)
   local v, _, vrel = slider('##cm_vol', masterVolume * 100, 0, 100, function(x) return string.format('%d%%', math.floor(x + 0.5)) end, IX, IW, T_ACC)
   if math.abs(v - masterVolume * 100) > 0.01 then setMasterVolume(v, false) end
   if vrel then setMasterVolume(vrel) end -- saved once, when the mouse is released
@@ -1377,6 +1221,45 @@ local function drawSettingsTab()
   if button('##cm_range_reset', 'Reset (' .. CFG.hearDistance .. ' m)', IX, 130, 26) then setHearDist(CFG.hearDistance) end
   cardEnd()
 
+  -- v0.6: 3D sound
+  local sndOn = SND.mix or SND.spatial
+  cardBegin('sound', '3D SOUND', sndOn and 'ON' or 'OFF', sndOn and T_OK or T_OFF)
+  if toggle('##cm_mix', 'Cockpit louder, outside quieter', SND.mix, IX, IW) then
+    SND.mix = not SND.mix
+    saveSnd('mix', SND.mix and 1 or 0)
+  end
+  if SND.mix then
+    gap(4)
+    local ov, _, orel = slider('##cm_outside', SND.outside * 100, 30, 100,
+      function(x) return 'Outside volume  ' .. math.floor(x + 0.5) .. '%' end, IX, IW, T_ACC)
+    if math.abs(ov - SND.outside * 100) > 0.01 then SND.outside = ov / 100 end
+    if orel then saveSnd('outLevel', math.floor(orel + 0.5)) end
+    gap(4)
+    local cv, _, crel = slider('##cm_cabin', SND.cabin * 100, 0, 80,
+      function(x) return 'Cabin muffles other cars  ' .. math.floor(x + 0.5) .. '%' end, IX, IW, T_INFO)
+    if math.abs(cv - SND.cabin * 100) > 0.01 then SND.cabin = cv / 100 end
+    if crel then saveSnd('cabin', math.floor(crel + 0.5)) end
+  end
+  gap(4)
+  if toggle('##cm_3d', '3D position (left / right, tunnels)', SND.spatial, IX, IW) then
+    SND.spatial = not SND.spatial
+    saveSnd('spatial', SND.spatial and 1 or 0)
+    recreatePlayers()
+  end
+  gap(2)
+  if toggle('##cm_fx', 'Sound rings + song name above cars', SND.fx, IX, IW) then
+    SND.fx = not SND.fx
+    saveSnd('worldFx', SND.fx and 1 or 0)
+  end
+  if SND.spatial and not SND.threeD then
+    gap(2)
+    textRow('3D position does not work on this PC, plain stereo is used.', T_WARN.fg, ui.Font.Small, 16)
+  elseif LAY.hints then
+    gap(2)
+    textRow('Inside the playing car = full volume. Only changes what you hear.', COL.dim, ui.Font.Small, 16)
+  end
+  cardEnd()
+
   cardBegin('notif', 'NOTIFICATIONS')
   if toggle('##cm_notify', 'Tell me when a nearby car starts music', notifyNearby, IX, IW) then
     notifyNearby = not notifyNearby
@@ -1420,7 +1303,7 @@ local function drawSettingsTab()
   if LAY.cmds then
     cardBegin('cmds', 'CHAT COMMANDS', '/ or !', T_OFF)
     local rows = {
-      { '/menu', 'open / close (Ctrl+Shift+M)' }, { '/play <song or link>', 'search a song / play a link' },
+      { '/menu', 'open / close (Ctrl+Shift+M)' }, { '/play <link>', 'play a link on your car' },
       { '/stop', 'pause (Play resumes)' }, { '/mute [ID or name]', 'mute all, or one car' },
       { '/vol 0-100', 'your music volume' }, { '/range 20-300', 'your hearing distance' },
       { '/playing', 'list cars playing music' },
@@ -1531,6 +1414,49 @@ function script.drawUI()
   end
 end
 
+-- ───────────────────────────── in-world effect (v0.6) ─────────────────────────────
+-- Sound rings on the ground around a car that plays music + the song name above it.
+-- Drawn in script.draw3D. The rings pulse at a fixed rhythm (the audio is not analysed).
+local worldErrLogged = false
+local RING_N, WORLD_UP = 3, vec3(0, 1, 0)
+
+local function drawWorld()
+  local listener = listenerPosition()
+  local ac1, ac2, ac3 = ACC.r, ACC.g, ACC.b
+  for idx, s in pairs(streams) do
+    -- only for music you can really hear, and not around the car you are sitting in
+    if s.player and s.loaded and (s.vol or 0) > 0.02 and SND.camCar ~= idx and not (globalMute or mutedCars[idx]) then
+      local c = ac.getCar(idx)
+      if c then
+        local d = c.position:distance(listener)
+        local fade = 1 - math.max(0, math.min(1, (d - 15) / math.max(10, CFG.fxRange - 15)))
+        if fade > 0.01 then
+          local ground = c.position + vec3(0, 0.07, 0)
+          for k = 0, RING_N - 1 do
+            local ph = (now * 0.8 + k / RING_N) % 1
+            local a = (1 - ph) ^ 1.6 * 0.75 * fade
+            render.circle(ground, WORLD_UP, 1.4 + ph * 4.2, rgbm(0, 0, 0, 0), rgbm(ac1 * 2, ac2 * 2, ac3 * 2, a))
+          end
+        end
+        if d < CFG.labelRange then
+          s.name = s.name or trackName(s.url)
+          local lf = 1 - math.max(0, math.min(1, (d - CFG.labelRange * 0.6) / (CFG.labelRange * 0.4)))
+          render.debugText(c.position + vec3(0, 2.1, 0), s.name, rgbm(1.5, 1.7, 2.2, lf), 1)
+        end
+      end
+    end
+  end
+end
+
+function script.draw3D()
+  if not SND.fx or next(streams) == nil then return end
+  local ok, err = pcall(drawWorld)
+  if not ok and not worldErrLogged then
+    worldErrLogged = true
+    ac.log('[CarMusic] in-world effect error (it will keep trying): ' .. tostring(err))
+  end
+end
+
 -- ───────────────────────────── chat commands ─────────────────────────────
 local COMMANDS = { play = true, stop = true, mute = true, vol = true, playing = true, menu = true, range = true }
 
@@ -1563,8 +1489,12 @@ local function handleCommand(text)
   cmd = cmd:lower()
 
   if cmd == 'play' then
-    if arg == '' then notify('Usage: /play <song name or link>') return end
-    playInput(arg)
+    if arg == '' then notify('Usage: /play <direct audio link>') return end
+    if not validUrl(arg) then
+      notify('Link rejected: ' .. urlProblem(arg))
+      return
+    end
+    playLink(arg)
 
   elseif cmd == 'stop' then
     pauseOwn()
@@ -1612,52 +1542,22 @@ local function handleCommand(text)
   end
 end
 
--- v0.5: is this chat line from US? Normally our own car is index 0. As a safety net (in case a CSP build reports
--- our own line with another index) the same driver name as car 0 counts as us too.
-local function isOwnChat(senderCarIndex)
-  if senderCarIndex == 0 then return true end
-  local ok, same = pcall(function()
-    local me = ac.getDriverName(0)
-    return type(senderCarIndex) == 'number' and senderCarIndex > 0 and me ~= nil and me ~= ''
-      and ac.getDriverName(senderCarIndex) == me
-  end)
-  return ok and same == true
-end
-
-local chatSeen, chatDiag = 0, 0
 local okChat, errChat = pcall(function() ac.onChatMessage(function(message, senderCarIndex)
   if type(message) ~= 'string' then return false end
   log('chat', senderCarIndex, message)
-  local own = isOwnChat(senderCarIndex)
-  local text = message
-  local cmd = text:match('^%s*[/!](%a+)')
-  if not cmd and own then -- in case our own line comes with the name in front ("Name: /menu")
-    local rest = text:match('^[^/!:]-:%s*([/!]%a+.*)$')
-    if rest then text, cmd = rest, rest:match('^%s*[/!](%a+)') end
-  end
-  local isCmd = cmd ~= nil and COMMANDS[cmd:lower()] == true
-  -- diagnosis (always on, but only the first few lines): shows in the CSP log what the chat hook really receives
-  chatSeen = chatSeen + 1
-  if chatSeen <= 3 and not isCmd then ac.log(string.format('[CarMusic] chat hook is alive: message #%d from index %s (not a music command)', chatSeen, tostring(senderCarIndex))) end
-  if isCmd and chatDiag < 8 then
-    chatDiag = chatDiag + 1
-    ac.log(string.format('[CarMusic] chat hook saw a command: from index %s, own=%s, text=%s', tostring(senderCarIndex), tostring(own), message))
-  end
-  if not isCmd then return false end
-  if own then handleCommand(text) end -- only act on OUR OWN typed commands
+  local cmd = message:match('^%s*[/!](%a+)')
+  if not cmd or not COMMANDS[cmd:lower()] then return false end
+  if senderCarIndex == 0 then handleCommand(message) end -- only act on OUR OWN typed commands
   return true -- hide the command text from the chat window
 end) end)
 if not okChat then ac.log('[CarMusic] could not hook the chat (chat commands are off): ' .. tostring(errChat)) end
-ac.log(string.format('[CarMusic] v0.6 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M',
-  okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED'))
+ac.log(string.format('[CarMusic] v0.6 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
+  okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED', SND.spatial and 'on' or 'off'))
 
 -- ───────────────────────────── main loop ─────────────────────────────
 function script.update(dt)
   now = now + dt
-  if RES.busy and now > RES.deadline then -- v0.6: the web request never answered
-    RES.token, RES.busy = RES.token + 1, false
-    notify('That took too long. Try again, or paste a direct link.')
-  end
+  updateCamState()
   local listener = listenerPosition()
 
   for idx, s in pairs(streams) do
@@ -1682,7 +1582,7 @@ function script.update(dt)
         end
       end
 
-      if s.player then updatePlayer(s, d) end
+      if s.player then updatePlayer(s, d, c) end
     end
   end
 
