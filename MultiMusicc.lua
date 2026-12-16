@@ -1,7 +1,9 @@
 --[[
-CarMusic v0.5 — CSP *online script* for Assetto Corsa (server-delivered)
+CarMusic v0.6 — CSP *online script* for Assetto Corsa (server-delivered)
 
-v0.5 (UI only, the music / network code is unchanged):
+v0.5 / v0.6 (the music / network engine is unchanged; v0.6 adds the link + song resolver):
+  - play anything: /play <song name> searches a free catalogue (Audius); /play <link> also works with share links
+    (Dropbox, Google Drive, GitHub) and web pages that contain an audio file. See CFG.enableSearch / CFG.resolvePages.
   - header: Iran Midnight Club logo + "IranMidNightClub" title (PANEL_TITLE / PANEL_SUBTITLE near the top of the UI code)
   - default theme "Midnight Club" (blue + white like the server logo) + 4 other themes
   - bigger link box with a clear button and live link check
@@ -75,6 +77,11 @@ local CFG = {
   maxUrlLength    = 155,  -- chars (network message limit is 175 bytes total; keep string(160) below in sync)
   allowedHosts    = {},   -- {} = any host. e.g. { 'cdn.myserver.com', 'files.catbox.moe' }
   blockPrivateHosts = true, -- v0.2: refuse localhost / LAN IPs (stops people poking your router via a "song" link)
+  -- v0.6: "play anything"
+  enableSearch    = true,  -- /play <song name> searches a free music catalogue and plays the first result
+  resolvePages    = true,  -- /play <web page link> looks for the audio file inside the page (before: direct links only)
+  searchApi       = 'https://api.audius.co', -- catalogue used by the song search (Audius: open API, full-length tracks)
+  searchApp       = 'IranMidNightClub',      -- app name sent to the catalogue: letters and digits only
   debug           = false, -- verbose logging into the CSP log
 }
 
@@ -89,6 +96,8 @@ local now = 0           -- script clock in seconds
 local heartbeatTimer = 0
 local lastPlayAt = -10
 local resumeUrl, resumePos = nil, nil  -- v0.3: where Stop left off, so Play can resume
+local resumeName = nil                 -- v0.6: nice name of the paused song (search results have one)
+local RES = { token = 0, busy = false, deadline = 0, label = '', lastAt = -10, input = '' } -- v0.6: link / search resolver state
 local musicEvent        -- assigned below (ac.OnlineEvent send function)
 
 -- v0.2: UI state + persistent settings (volume and last link survive restarts)
@@ -299,28 +308,31 @@ local function stopOwn(silent)
   if not silent then notify('Music stopped.') end
 end
 
-local function startOwn(url, offset)
+local function startOwn(url, offset, name)
   if now - lastPlayAt < 1 then return end
   lastPlayAt = now
   offset = offset or 0
   dropStream(0)
   resumeUrl, resumePos = nil, nil
-  streams[0] = { url = url, base = offset, t0 = now, owner = true, idx = 0, startOffset = offset }
+  streams[0] = { url = url, base = offset, t0 = now, owner = true, idx = 0, startOffset = offset, name = name }
   heartbeatTimer = 0
   sendState()
-  notify(offset > 2 and ('Resuming at ' .. fmtTime(offset) .. '...') or 'Loading music... (Stop pauses, Play resumes)')
+  notify(offset > 2 and ('Resuming at ' .. fmtTime(offset) .. '...') or (name and ('Loading: ' .. name) or 'Loading music... (Stop pauses, Play resumes)'))
 end
 
 -- v0.3: Stop = pause. Listeners are told to stop, we remember the position.
 local function pauseOwn()
+  local wasSearching = RES.busy
+  if wasSearching then RES.token, RES.busy = RES.token + 1, false end -- Stop also cancels a search that is still running
   local s = streams[0]
+  if wasSearching and not (s and s.owner) then notify('Search cancelled.') return end
   if not (s and s.owner) then
     notify(resumeUrl and 'Already stopped. Press Play to resume.' or 'Nothing is playing.')
     return
   end
   local url, pos = s.url, streamPosition(s)
   stopOwn(true)
-  resumeUrl, resumePos = url, pos
+  resumeUrl, resumePos, resumeName = url, pos, s.name
   notify('Stopped at ' .. fmtTime(pos) .. '. Press Play to resume.')
 end
 
@@ -337,11 +349,308 @@ local function seekOwn(t)
 end
 
 -- v0.3: Play button / /play: same link as the one we stopped -> resume, otherwise start from 0
-local function playLink(url)
+local function playLink(url, name)
   local own = streams[0]
   if own and own.url == url then notify('Already playing this link.') return end
   local offset = (resumeUrl == url and resumePos) or 0
-  startOwn(url, offset)
+  startOwn(url, offset, name or (resumeUrl == url and resumeName) or nil)
+end
+
+-- ───────────────────────────── v0.6: play anything (share links, web pages, song names) ─────────────────────────────
+-- /play and the Play button give the typed text to playInput(). It works out what it is:
+--   * a song name (no "http")            -> search the free Audius catalogue, play the first full-length result
+--   * Dropbox / Google Drive / GitHub    -> turned into a direct file link
+--   * YouTube / Spotify / SoundCloud ... -> refused with an explanation (they have no downloadable audio file)
+--   * a link ending in .mp3 / .m4a ...   -> played as before
+--   * any other link                     -> its headers are checked first: audio -> played, web page -> the audio file
+--                                           inside the page is looked for, anything unclear -> played directly (old behaviour)
+-- Every link that comes out of this goes through validUrl() again (same safety rules as a typed link).
+-- Nothing here changes how music is shared: the final link is sent to the other players like any other link.
+local AUDIO_EXTS = { 'mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma' }
+local AUDIO_EXT_SET = {}
+for _, e in ipairs(AUDIO_EXTS) do AUDIO_EXT_SET[e] = true end
+local UA = 'Mozilla/5.0 (compatible; IranMidNightClubMusic/1.0)'
+
+-- sites that never give out an audio file (and where taking it would break their terms)
+local BLOCKED_SITES = { 'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'spotify.com', 'soundcloud.com', 'music.apple.com',
+  'deezer.com', 'tidal.com', 'tiktok.com', 'twitch.tv', 'instagram.com', 'facebook.com' }
+
+local function hostOf(url)
+  local auth = url:lower():match('^https?://([^/%?#]*)')
+  return auth and auth:match('^([^:]+)') or nil
+end
+
+local function isBlockedSite(url)
+  local host = hostOf(url)
+  if not host then return false end
+  for _, h in ipairs(BLOCKED_SITES) do
+    if host == h or host:sub(-(#h + 1)) == '.' .. h then return true end
+  end
+  return false
+end
+
+local function hasAudioExt(url)
+  local path = (url:gsub('[%?#].*$', ''))
+  local ext = path:match('%.(%w+)$')
+  return ext ~= nil and AUDIO_EXT_SET[ext:lower()] == true
+end
+
+-- Dropbox / Google Drive / GitHub "share" links -> direct file links. Returns nil when the link is not one of them.
+local function normalizeShareLink(url)
+  local host = hostOf(url)
+  if not host then return nil end
+  if host == 'dropbox.com' or host == 'www.dropbox.com' or host == 'dl.dropbox.com' then
+    local base = url:match('^(https?://[^%?#]+)')
+    local rlkey = url:match('[%?&]rlkey=([%w_%-]+)')
+    return base .. '?' .. (rlkey and ('rlkey=' .. rlkey .. '&') or '') .. 'dl=1'
+  elseif host == 'drive.google.com' or host == 'docs.google.com' then
+    local id = url:match('/file/d/([%w_%-]+)') or url:match('[%?&]id=([%w_%-]+)')
+    if id then return 'https://drive.google.com/uc?export=download&id=' .. id end
+  elseif host == 'github.com' or host == 'www.github.com' then
+    local user, repo, rest = url:match('^https?://[^/]+/([^/]+)/([^/]+)/blob/([^%?#]+)')
+    if user then return 'https://raw.githubusercontent.com/' .. user .. '/' .. repo .. '/' .. rest end
+  end
+  return nil
+end
+
+local function urlEncode(s)
+  return (s:gsub('[^%w%-_%.~]', function(c) return string.format('%%%02X', c:byte()) end))
+end
+
+local function cutUtf8(s, maxBytes)
+  if #s <= maxBytes then return s end
+  s = s:sub(1, maxBytes)
+  return (s:gsub('[\192-\255][\128-\191]*$', ''))
+end
+
+local function cleanName(s)
+  s = tostring(s or ''):gsub('[%c]', ' '):gsub('%s+', ' '):gsub('^%s+', ''):gsub('%s+$', '')
+  return cutUtf8(s, 60)
+end
+
+-- "&amp;" / "\/" / "\u0026" -> normal characters (for links found inside HTML or JSON)
+local function cleanRef(s)
+  s = s:gsub('\\u0026', '&'):gsub('\\u002[fF]', '/'):gsub('\\/', '/')
+  s = s:gsub('&amp;', '&'):gsub('&#38;', '&'):gsub('&#x2[fF];', '/'):gsub('&#47;', '/')
+  s = s:gsub('^%s+', ''):gsub('%s+$', '')
+  return (s:gsub('^[%a%-:]+=', ''))
+end
+
+-- "/a/b/../c/./d" -> "/a/c/d"  (a downloader may not tidy these up on its own)
+local function removeDotSegments(path)
+  path = path:gsub('/%./', '/')
+  while true do
+    local n
+    path, n = path:gsub('/[^/]+/%.%./', '/', 1)
+    if n == 0 then break end
+  end
+  path = path:gsub('^/%.%./', '/'):gsub('/%.$', '/')
+  return path
+end
+
+local function absoluteUrl(ref, base)
+  if ref == '' or ref:find('^data:') or ref:find('^javascript:') or ref:find('^#') or ref:find('^mailto:') then return nil end
+  if ref:lower():find('^https?://') then return ref end
+  local scheme, origin, path = base:match('^(https?)://([^/%?#]*)([^%?#]*)')
+  if not scheme then return nil end
+  if ref:sub(1, 2) == '//' then return scheme .. ':' .. ref end
+  local refPath, refRest = ref:match('^([^%?#]*)(.*)$')
+  if refPath:sub(1, 1) ~= '/' then refPath = (path:match('^(.*/)') or '/') .. refPath end
+  return scheme .. '://' .. origin .. removeDotSegments(refPath) .. refRest
+end
+
+-- all audio file links found in a web page, best guesses first
+local function extractAudioLinks(html, base)
+  local out, seen = {}, {}
+  local function add(ref)
+    if not ref then return end
+    local u = absoluteUrl(cleanRef(ref), base)
+    if u and not seen[u] then seen[u] = true out[#out + 1] = u end
+  end
+  if #html > 1500000 then html = html:sub(1, 1500000) end
+  -- 1) <meta property="og:audio" content="..."> and friends
+  for tag in html:gmatch('<[Mm][Ee][Tt][Aa][^>]*>') do
+    local key = (tag:match('[Pp][Rr][Oo][Pp][Ee][Rr][Tt][Yy]%s*=%s*["\']([^"\']+)["\']')
+      or tag:match('[Nn][Aa][Mm][Ee]%s*=%s*["\']([^"\']+)["\']') or ''):lower()
+    if key == 'og:audio' or key == 'og:audio:url' or key == 'og:audio:secure_url' or key == 'twitter:player:stream' then
+      add(tag:match('[Cc][Oo][Nn][Tt][Ee][Nn][Tt]%s*=%s*["\']([^"\']+)["\']'))
+    end
+  end
+  -- 2) <audio src> and <source src type="audio/...">
+  for name, attrs in html:gmatch('<(%a+)([^>]*)>') do
+    local n = name:lower()
+    if n == 'audio' or n == 'source' then
+      local ref = attrs:match('[Ss][Rr][Cc]%s*=%s*["\']([^"\']+)["\']')
+      if ref then
+        local typ = (attrs:match('[Tt][Yy][Pp][Ee]%s*=%s*["\']([^"\']+)["\']') or ''):lower()
+        if n == 'audio' or typ:find('^audio') or hasAudioExt(ref) then add(ref) end
+      end
+    end
+  end
+  -- 3) JSON-LD / player configs: "contentUrl": "...mp3"
+  for ref in html:gmatch('["\']contentUrl["\']%s*:%s*["\']([^"\']+)["\']') do
+    if hasAudioExt(cleanRef(ref)) then add(ref) end
+  end
+  -- 4) anything that looks like a link to an audio file, in page order
+  local lower, found = html:lower(), {}
+  for _, ext in ipairs(AUDIO_EXTS) do
+    local init = 1
+    while true do
+      local s, e = lower:find('%.' .. ext, init)
+      if not s then break end
+      init = e + 1
+      local nextc = html:sub(e + 1, e + 1)
+      if nextc == '' or nextc:find('[%?"\'<>%s\\%)#&;,]') then
+        local a = s
+        while a > 1 and not html:sub(a - 1, a - 1):find('["\'<>%s%(,]') do a = a - 1 end
+        local b = e
+        while b < #html and not html:sub(b + 1, b + 1):find('["\'<>%s\\%)]') do b = b + 1 end
+        if b - a < 600 then found[#found + 1] = { a, html:sub(a, b) } end
+      end
+    end
+  end
+  table.sort(found, function(x, y) return x[1] < y[1] end)
+  for i = 1, #found do add(found[i][2]) end
+  return out
+end
+
+local function pageTitle(html)
+  local t = html:match('<[Tt][Ii][Tt][Ll][Ee][^>]*>(.-)</[Tt][Ii][Tt][Ll][Ee]>')
+  if not t then return nil end
+  t = t:gsub('&amp;', '&'):gsub('&quot;', '"'):gsub('&#39;', "'"):gsub('&lt;', '<'):gsub('&gt;', '>')
+  t = cleanName(t)
+  return t ~= '' and t or nil
+end
+
+local function resolveDone(token, ok, url, name, message)
+  if token ~= RES.token then return end -- an old request that was replaced / cancelled / timed out: ignore its answer
+  RES.busy = false
+  if not ok then notify(message) return end
+  if not validUrl(url) then notify('Link rejected: ' .. urlProblem(url)) return end
+  if store then pcall(function() store.lastUrl = cutUtf8(RES.input, 150) end) end
+  playLink(url, name)
+end
+
+-- web.request wrapper: never throws, always answers exactly once through cb(err, response)
+local function webRequest(method, url, headers, cb)
+  if type(web) ~= 'table' or type(web.request) ~= 'function' then cb('web requests are not available') return end
+  local answered = false
+  local function once(err, response) if answered then return end answered = true cb(err, response) end
+  local ok, e = pcall(web.request, method, url, headers, once)
+  if not ok then once(tostring(e)) end
+end
+
+-- run fn(err, response) for a request, and turn any error inside it into a normal "failed" answer
+local function guarded(token, failMessage, fn)
+  return function(err, response)
+    if token ~= RES.token then return end
+    local ok, e = pcall(fn, err, response)
+    if not ok then
+      ac.log('[CarMusic] resolver error: ' .. tostring(e))
+      resolveDone(token, false, nil, nil, failMessage)
+    end
+  end
+end
+
+local function findInPage(token, url)
+  RES.label = 'Looking for the audio file on that page...'
+  webRequest('GET', url, { ['User-Agent'] = UA, Accept = 'text/html,application/xhtml+xml,*/*;q=0.5' },
+    guarded(token, 'Could not read that page.', function(err, resp)
+      if (err and err ~= '') or not resp or type(resp.body) ~= 'string' then
+        resolveDone(token, false, nil, nil, 'Could not open that page.') return
+      end
+      local links = extractAudioLinks(resp.body, url)
+      for _, l in ipairs(links) do
+        if validUrl(l) then resolveDone(token, true, l, pageTitle(resp.body)) return end
+      end
+      resolveDone(token, false, nil, nil, #links > 0 and 'The audio on that page can not be used (link too long or not allowed).'
+        or 'No audio file found on that page. Try a direct link or a song name.')
+    end))
+end
+
+local function resolveLink(token, url)
+  if isBlockedSite(url) then
+    resolveDone(token, false, nil, nil, 'That site only plays inside its own player. Type the song name instead and I will search for it.') return
+  end
+  local shared = normalizeShareLink(url)
+  if shared then resolveDone(token, true, shared) return end
+  if hasAudioExt(url) or not CFG.resolvePages then resolveDone(token, true, url) return end
+  -- unknown link: look at its headers first (nothing is downloaded), so radio streams still play like before
+  RES.label = 'Checking the link...'
+  webRequest('GET', url, { ['User-Agent'] = UA, [':headers-only'] = true },
+    guarded(token, 'Could not check that link.', function(err, resp)
+      if (err and err ~= '') or type(resp) ~= 'table' or not tonumber(resp.status) then
+        resolveDone(token, true, url) return -- can not tell: play it directly, exactly like v0.5 did
+      end
+      local status = tonumber(resp.status)
+      if status == 404 or status == 410 then resolveDone(token, false, nil, nil, 'That link does not exist any more (HTTP ' .. status .. ').') return end
+      local ct = tostring(resp.headers and resp.headers['content-type'] or ''):lower()
+      local len = tonumber(resp.headers and resp.headers['content-length'] or '') or 0
+      if (ct:find('text/html', 1, true) or ct:find('xhtml', 1, true)) and len < 3000000 then findInPage(token, url) return end
+      resolveDone(token, true, url) -- audio/*, octet-stream, anything else: play directly
+    end))
+end
+
+local function searchSong(token, query)
+  local api = (CFG.searchApi or ''):gsub('/+$', '')
+  local app = tostring(CFG.searchApp or 'CarMusic'):gsub('[^%w]', '')
+  local probe = urlProblem(api .. '/v1/tracks/x/stream')
+  if probe then resolveDone(token, false, nil, nil, 'Song search is not allowed on this server (' .. probe .. ').') return end
+  RES.label = 'Searching for "' .. cutUtf8(query, 30) .. '"...'
+  webRequest('GET', api .. '/v1/tracks/search?query=' .. urlEncode(query) .. '&limit=8&app_name=' .. app,
+    { ['User-Agent'] = UA, Accept = 'application/json' },
+    guarded(token, 'The song search sent an unreadable answer.', function(err, resp)
+      if (err and err ~= '') or type(resp) ~= 'table' or type(resp.body) ~= 'string' then
+        resolveDone(token, false, nil, nil, 'Song search is not reachable right now.') return
+      end
+      local status = tonumber(resp.status) or 0
+      if status ~= 200 then resolveDone(token, false, nil, nil, 'Song search answered with an error (HTTP ' .. status .. ').') return end
+      local list = nil
+      if type(JSON) == 'table' and type(JSON.parse) == 'function' then
+        local okJ, data = pcall(JSON.parse, resp.body)
+        if okJ and type(data) == 'table' and type(data.data) == 'table' then list = data.data end
+      end
+      local id, title, artist
+      if list then
+        for i = 1, #list do
+          local t = list[i]
+          if type(t) == 'table' and (type(t.id) == 'string' or type(t.id) == 'number') and t.is_streamable ~= false
+             and t.is_stream_gated ~= true and not (type(t.access) == 'table' and t.access.stream == false) then
+            id, title = tostring(t.id), t.title
+            artist = type(t.user) == 'table' and t.user.name or nil
+            break
+          end
+        end
+      else -- no JSON library: take the first track from the raw text
+        id = resp.body:match('"id"%s*:%s*"(%w+)"')
+        title = resp.body:match('"title"%s*:%s*"([^"]*)"')
+      end
+      if not id or not id:find('^%w+$') then resolveDone(token, false, nil, nil, 'No song found for "' .. cutUtf8(query, 30) .. '". Try other words.') return end
+      local name = cleanName(title or 'Unknown') .. (artist and artist ~= '' and (' - ' .. cleanName(artist)) or '')
+      resolveDone(token, true, api .. '/v1/tracks/' .. id .. '/stream?app_name=' .. app, cutUtf8(name, 60))
+    end))
+end
+
+-- the one entry point: chat /play and the Play button
+local function playInput(text)
+  text = tostring(text or ''):gsub('^%s+', ''):gsub('%s+$', '')
+  if text == '' then notify('Type a song name or paste a link first.') return end
+  if #text > 300 then notify('That text is too long.') return end
+  if RES.busy then notify('Still working on the last request... (Stop cancels it)') return end
+  RES.token = RES.token + 1
+  RES.busy, RES.deadline, RES.input, RES.label = true, now + 20, text, 'Working...'
+  local token = RES.token
+  local isLink = text:lower():find('^https?://') ~= nil
+  if not isLink and text:lower():find('^www%.[^%s]+%.[^%s]+') and not text:find('%s') then text, isLink = 'https://' .. text, true end
+  if isLink then
+    local ok, e = pcall(resolveLink, token, text)
+    if not ok then ac.log('[CarMusic] resolver error: ' .. tostring(e)) resolveDone(token, true, text) end -- never worse than before: try it directly
+  elseif CFG.enableSearch then
+    local ok, e = pcall(searchSong, token, text)
+    if not ok then ac.log('[CarMusic] search error: ' .. tostring(e)) resolveDone(token, false, nil, nil, 'Song search failed.') end
+  else
+    resolveDone(token, false, nil, nil, 'Song search is turned off here. Paste a link instead.')
+  end
 end
 
 -- ───────────────────────────── per-frame player update ─────────────────────────────
@@ -736,6 +1045,7 @@ end
 local function pillState()
   if globalMute then return 'MUTED', T_BAD end
   local own = streams[0]
+  if RES.busy and not own then return 'SEARCHING', T_INFO end
   if own then
     if own.status == 'failed' then return 'FAILED', T_BAD end
     if own.status == 'loading' then return 'LOADING', T_WARN end
@@ -748,6 +1058,7 @@ end
 
 -- nice track name from a link: last path part, url-decoded, no extension, shortened
 local function trackName(url)
+  if url:find('/v1/tracks/%w+/stream') then return 'Audius track' end
   local name = url:gsub('[%?#].*$', ''):match('([^/]+)$') or url
   name = name:gsub('%%(%x%x)', function(h) return string.char(tonumber(h, 16)) end):gsub('%.%w+$', ''):gsub('[_+]', ' ')
   if name == '' then name = 'Unknown track' end
@@ -876,7 +1187,7 @@ end
 -- ── Music tab
 local function drawMusicTab(own, count)
   if LAY.hints then
-    textRow('Paste a direct audio link. Everyone near your car hears it.', COL.dim, ui.Font.Small, 16)
+    textRow('Type a song name or paste a link. Everyone near your car hears it.', COL.dim, ui.Font.Small, 16)
     gap(4)
   end
 
@@ -912,7 +1223,7 @@ local function drawMusicTab(own, count)
     cardEnd()
   elseif resumeUrl then
     cardBegin('now', 'NOW PLAYING', 'PAUSED', T_WARN)
-    textRow(trackName(resumeUrl), COL.text, nil, 20)
+    textRow(resumeName or trackName(resumeUrl), COL.text, nil, 20)
     textRow('Stopped at ' .. fmtTime(resumePos) .. ' - press Play to resume', T_WARN.fg, ui.Font.Small, 16)
     cardEnd()
   end
@@ -942,7 +1253,7 @@ local function drawMusicTab(own, count)
     ui.drawRect(vec2(IX, p.y), vec2(IX + inW, p.y + ih), ACC, 10, ui.CornerFlags.All, 1.5)
   end
   if uiText == '' and not typing then
-    ui.drawTextClipped('Paste a direct audio link here  (Ctrl+V)', vec2(IX + 15, p.y), vec2(IX + inW - 12, p.y + ih), COL.dim, ALIGN_L, true)
+    ui.drawTextClipped('Song name or link  (Ctrl+V)', vec2(IX + 15, p.y), vec2(IX + inW - 12, p.y + ih), COL.dim, ALIGN_L, true)
   end
 
   -- clear (x) button, same height as the box
@@ -965,24 +1276,19 @@ local function drawMusicTab(own, count)
   local play = button('##cm_play', resumeUrl and not own and 'Resume' or 'Play', IX, bw, 36, 'accent')
   ui.sameLine(0, 0)
   local stop = button('##cm_stop', 'Stop', IX + bw + 8, bw, 36)
-  if play or enter == true then
-    local u = (uiText or ''):match('^%s*(.-)%s*$')
-    if validUrl(u) then
-      if store then pcall(function() store.lastUrl = u end) end
-      playLink(u)
-    else
-      notify('Link rejected: ' .. urlProblem(u))
-    end
-  end
+  if play or enter == true then playInput(uiText) end
   if stop then pauseOwn() end
   gap(2)
   -- live check of what is in the box (only once you stopped typing); otherwise the grey hint
   local trimmed = (uiText or ''):match('^%s*(.-)%s*$')
-  local prob = (trimmed ~= '' and not typing) and urlProblem(trimmed) or nil
-  if prob then
+  local isLink = trimmed:lower():find('^https?://') ~= nil
+  local prob = (isLink and not typing) and urlProblem(trimmed) or nil
+  if RES.busy then
+    textRow(RES.label, T_INFO.fg, ui.Font.Small, 16)
+  elseif prob then
     textRow(prob, T_BAD.fg, ui.Font.Small, 16)
   elseif LAY.hints then
-    textRow('Direct mp3 / aac links or radio streams. YouTube and Spotify links do not work.', COL.dim, ui.Font.Small, 16)
+    textRow('Song name = online search. Links: mp3, Dropbox, Drive, web pages.', COL.dim, ui.Font.Small, 16)
   end
   cardEnd()
 
@@ -1114,7 +1420,7 @@ local function drawSettingsTab()
   if LAY.cmds then
     cardBegin('cmds', 'CHAT COMMANDS', '/ or !', T_OFF)
     local rows = {
-      { '/menu', 'open / close (Ctrl+Shift+M)' }, { '/play <link>', 'play a link on your car' },
+      { '/menu', 'open / close (Ctrl+Shift+M)' }, { '/play <song or link>', 'search a song / play a link' },
       { '/stop', 'pause (Play resumes)' }, { '/mute [ID or name]', 'mute all, or one car' },
       { '/vol 0-100', 'your music volume' }, { '/range 20-300', 'your hearing distance' },
       { '/playing', 'list cars playing music' },
@@ -1257,12 +1563,8 @@ local function handleCommand(text)
   cmd = cmd:lower()
 
   if cmd == 'play' then
-    if arg == '' then notify('Usage: /play <direct audio link>') return end
-    if not validUrl(arg) then
-      notify('Link rejected: ' .. urlProblem(arg))
-      return
-    end
-    playLink(arg)
+    if arg == '' then notify('Usage: /play <song name or link>') return end
+    playInput(arg)
 
   elseif cmd == 'stop' then
     pauseOwn()
@@ -1310,21 +1612,52 @@ local function handleCommand(text)
   end
 end
 
+-- v0.5: is this chat line from US? Normally our own car is index 0. As a safety net (in case a CSP build reports
+-- our own line with another index) the same driver name as car 0 counts as us too.
+local function isOwnChat(senderCarIndex)
+  if senderCarIndex == 0 then return true end
+  local ok, same = pcall(function()
+    local me = ac.getDriverName(0)
+    return type(senderCarIndex) == 'number' and senderCarIndex > 0 and me ~= nil and me ~= ''
+      and ac.getDriverName(senderCarIndex) == me
+  end)
+  return ok and same == true
+end
+
+local chatSeen, chatDiag = 0, 0
 local okChat, errChat = pcall(function() ac.onChatMessage(function(message, senderCarIndex)
   if type(message) ~= 'string' then return false end
   log('chat', senderCarIndex, message)
-  local cmd = message:match('^%s*[/!](%a+)')
-  if not cmd or not COMMANDS[cmd:lower()] then return false end
-  if senderCarIndex == 0 then handleCommand(message) end -- only act on OUR OWN typed commands
+  local own = isOwnChat(senderCarIndex)
+  local text = message
+  local cmd = text:match('^%s*[/!](%a+)')
+  if not cmd and own then -- in case our own line comes with the name in front ("Name: /menu")
+    local rest = text:match('^[^/!:]-:%s*([/!]%a+.*)$')
+    if rest then text, cmd = rest, rest:match('^%s*[/!](%a+)') end
+  end
+  local isCmd = cmd ~= nil and COMMANDS[cmd:lower()] == true
+  -- diagnosis (always on, but only the first few lines): shows in the CSP log what the chat hook really receives
+  chatSeen = chatSeen + 1
+  if chatSeen <= 3 and not isCmd then ac.log(string.format('[CarMusic] chat hook is alive: message #%d from index %s (not a music command)', chatSeen, tostring(senderCarIndex))) end
+  if isCmd and chatDiag < 8 then
+    chatDiag = chatDiag + 1
+    ac.log(string.format('[CarMusic] chat hook saw a command: from index %s, own=%s, text=%s', tostring(senderCarIndex), tostring(own), message))
+  end
+  if not isCmd then return false end
+  if own then handleCommand(text) end -- only act on OUR OWN typed commands
   return true -- hide the command text from the chat window
 end) end)
 if not okChat then ac.log('[CarMusic] could not hook the chat (chat commands are off): ' .. tostring(errChat)) end
-ac.log(string.format('[CarMusic] v0.5 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M',
+ac.log(string.format('[CarMusic] v0.6 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M',
   okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED'))
 
 -- ───────────────────────────── main loop ─────────────────────────────
 function script.update(dt)
   now = now + dt
+  if RES.busy and now > RES.deadline then -- v0.6: the web request never answered
+    RES.token, RES.busy = RES.token + 1, false
+    notify('That took too long. Try again, or paste a direct link.')
+  end
   local listener = listenerPosition()
 
   for idx, s in pairs(streams) do
