@@ -1,5 +1,26 @@
 --[[
-CarMusic v0.6 — CSP *online script* for Assetto Corsa (server-delivered)
+CarMusic v0.9.1 — CSP *online script* for Assetto Corsa (server-delivered)
+
+v0.9.1: bug fixes (other players' chat is no longer hidden, less work per frame).
+
+v0.9 (UI): MINIMIZE. The "x" in the panel header is now a "–" that shrinks the panel into a small floating
+  MUSIC button (drag it anywhere, click it to open the panel again). The button has a tiny x that hides it
+  completely. Players see the button right after joining, so nobody has to type /menu every time.
+  /menu or Ctrl+Shift+M: opens the panel / minimizes it again (and brings the button back if it was hidden).
+  The state (open / minimized / hidden) and the button position are remembered.
+
+v0.8 / v0.7 (sound only, the network message is still unchanged):
+  - 3D position is always on (no switch). The rings + song name above cars are GONE.
+  - OUTSIDE VOLUME is AUTO by default: it is your music volume minus a little, so it always depends on it:
+        volume 100 %       -> outside 70 %
+        volume 80 %        -> outside 60 %   (between 80 and 100 it slides smoothly: 90 % -> 65 %)
+        volume 50 .. 80 %  -> outside = volume - 20
+        volume under 50 %  -> outside = volume - 10
+    (the outside level is never lower than half of your volume, so quiet settings do not vanish outside)
+    The slider shows that outside volume. Touch it and auto turns off (switch "Auto" back on any time).
+  - MUSIC COMES THROUGH THE CAR: sitting in the cockpit, the song is placed at your dashboard (a bit ahead
+    and below your eyes) with a tight 3D radius, so it has a real direction: it turns with you when you
+    look left / right and sounds like the car's speakers, not like a flat song laid over the game.
 
 v0.6 (sound + in-world effects. The network message is unchanged, so v0.5 and v0.6 players hear each other):
   - COCKPIT / OUTSIDE MIX: music is at full level when your camera is inside the car that plays it
@@ -9,9 +30,7 @@ v0.6 (sound + in-world effects. The network message is unchanged, so v0.5 and v0
   - 3D POSITION: every song is played from the position of its car through the game's 3D audio
     (FMOD): you hear it left / right / behind you, it follows the car as it drives past and it reacts to
     tunnel reverb. If a PC can not do it, that stream silently falls back to the old plain stereo.
-  - IN-WORLD EFFECT: sound rings on the ground around a car that plays music, and the song name floating
-    above it when you are close. (The rings pulse at a fixed rhythm, they do NOT read the real audio.)
-  - Settings > 3D SOUND has switches for all of it. Defaults: everything on.
+  - Settings > 3D SOUND: cockpit / outside mix with its levels.
 
 v0.5 (UI only, the music / network code is unchanged):
   - header: Iran Midnight Club logo + "IranMidNightClub" title (PANEL_TITLE / PANEL_SUBTITLE near the top of the UI code)
@@ -24,7 +43,7 @@ v0.5 (UI only, the music / network code is unchanged):
     and when it gets small, less important parts (tiles, hint texts, command list...) hide
     themselves. It can not be made smaller than MIN_W x MIN_H.
 
-Control panel: open / close it with the chat command /menu (or !menu). Drag it by the header,
+Control panel: open / minimize it with the chat command /menu (or !menu). Drag it by the header,
 its position is saved. Three tabs:
   Music    = live tiles (volume / range / cars playing), now playing + seek bar, link box,
              Play / Stop (Stop keeps the position, Play resumes), volume
@@ -34,7 +53,7 @@ its position is saved. Three tabs:
 Chat commands still work (typed by the player; '/' or '!' prefix both work):
   /play <direct audio link>   start music on your car (everyone nearby hears it)
   /stop                       stop your music (keeps the position: /play with the same link resumes)
-  /menu                       open / close the control panel (also: Ctrl+Shift+M)
+  /menu                       open / minimize the control panel (also: Ctrl+Shift+M)
   /mute                       toggle: mute ALL car music for you (local only)
   /mute <ID or name>          toggle: mute one car's music for you (local only)
   /vol <0-100>                your personal master volume for car music
@@ -96,10 +115,11 @@ local CFG = {
   emitHeight      = 0.6,  -- m : the music comes from this high above the car's origin
   doppler         = 0,    -- 0 = off. 0.3 .. 1 = pitch shift when cars drive past (EXPERIMENTAL, not tested in game)
   envSmooth       = 5,    -- how fast levels follow a camera change (higher = faster)
-  defOutside      = 70,   -- % : default "outside volume" (inside the playing car is always 100 %)
+  defOutside      = 70,   -- % : outside volume used when auto is switched off the first time
   defCabin        = 45,   -- % : default "cabin muffles other cars" while you sit in your own cockpit
-  fxRange         = 70,   -- m : sound rings are drawn up to this distance
-  labelRange      = 30,   -- m : the song name above a car is shown inside this distance
+  cabinMin        = 2,    -- m : 3D radius while the camera is inside the playing car (smaller = clearer direction)
+  dashFwd         = 0.55, -- m : in the cockpit the music sits this far ahead of the car's centre ...
+  dashUp          = 0.40, -- m : ... and this high (about where a dashboard / speakers are)
 }
 
 -- ───────────────────────────── state ─────────────────────────────
@@ -118,7 +138,7 @@ local musicEvent        -- assigned below (ac.OnlineEvent send function)
 -- v0.2: UI state + persistent settings (volume and last link survive restarts)
 local store = nil
 pcall(function() store = ac.storage({ volume = 100, lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600,
-  mix = 1, spatial = 1, worldFx = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin }) end)
+  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin }) end)
 local masterVolume = ((store and tonumber(store.volume)) or 100) / 100
 local hearDist = math.max(CFG.minHear, math.min(CFG.maxHear, (store and tonumber(store.hearDist)) or CFG.hearDistance))
 local notifyNearby = not (store and tonumber(store.notify) == 0) -- v0.4: message when a nearby car starts music
@@ -126,15 +146,25 @@ local notifyNearby = not (store and tonumber(store.notify) == 0) -- v0.4: messag
 -- v0.6: 3D sound settings + live camera state (one table = one local variable)
 local SND = {
   mix     = not (store and tonumber(store.mix) == 0),      -- cockpit louder / outside quieter
-  spatial = not (store and tonumber(store.spatial) == 0),  -- real 3D position (left / right, tunnels)
-  fx      = not (store and tonumber(store.worldFx) == 0),  -- rings + song name above cars
-  outside = math.max(0.3, math.min(1, ((store and tonumber(store.outLevel)) or CFG.defOutside) / 100)),
+  spatial = true,  -- real 3D position (always on)
+  auto    = not (store and tonumber(store.outAuto) == 0),  -- outside volume follows your volume
+  outside = math.max(0.1, math.min(1, ((store and tonumber(store.outLevel)) or CFG.defOutside) / 100)), -- manual outside volume (same scale as your volume)
   cabin   = math.max(0, math.min(0.8, ((store and tonumber(store.cabin)) or CFG.defCabin) / 100)),
   camCar  = nil,   -- index of the car whose cabin the camera is in right now (nil = camera is outside)
   threeD  = true,  -- set to false when we found out that 3D players can not be positioned on this PC
   fail3D  = 0,
 }
-local panelOpen = false
+-- v0.9: panel mode: 1 = open, 2 = minimized to a small MUSIC button (default), 0 = hidden (only /menu brings it back)
+local panelMode = 2
+if store and tonumber(store.panelMode) and tonumber(store.panelMode) >= 0 and tonumber(store.panelMode) <= 2 then
+  panelMode = math.floor(tonumber(store.panelMode))
+end
+local pillRelayout = true -- put the button where the panel's top-right corner is (until you drag the button yourself)
+local function setPanelMode(m)
+  if m == 2 and panelMode ~= 2 then pillRelayout = true end
+  panelMode = m
+  if store then pcall(function() store.panelMode = m end) end
+end
 local uiText = (store and type(store.lastUrl) == 'string') and store.lastUrl or ''
 local uiMsg, uiMsgT = '', -100
 local uiErrLogged = false
@@ -235,20 +265,23 @@ local function listenerPosition()
 end
 
 -- v0.6: is the camera inside a cabin? (cockpit camera or dash camera of the focused car)
+-- (v0.9.1: the helper functions are created once, not every frame)
+local function camInsideCar()
+  local sim = ac.getSim()
+  local m = sim.cameraMode
+  if m == ac.CameraMode.Cockpit or (m == ac.CameraMode.Drivable and sim.driveableCameraMode == ac.DrivableCamera.Dash) then
+    local f = sim.focusedCar
+    return (f and f >= 0) and f or 0
+  end
+  return false
+end
+local function camNearOwnCar() return ac.getCar(0).position:closerToThan(listenerPosition(), 1.6) end
 local function updateCamState()
-  local ok, inside = pcall(function()
-    local sim = ac.getSim()
-    local m = sim.cameraMode
-    if m == ac.CameraMode.Cockpit or (m == ac.CameraMode.Drivable and sim.driveableCameraMode == ac.DrivableCamera.Dash) then
-      local f = sim.focusedCar
-      return (f and f >= 0) and f or 0
-    end
-    return false
-  end)
+  local ok, inside = pcall(camInsideCar)
   if ok then
     SND.camCar = inside or nil
   else -- those sim fields are missing on this CSP version: guess from the distance to our own car
-    local okG, near = pcall(function() return ac.getCar(0).position:closerToThan(listenerPosition(), 1.6) end)
+    local okG, near = pcall(camNearOwnCar)
     SND.camCar = (okG and near) and 0 or nil
   end
 end
@@ -257,10 +290,29 @@ end
 --   camera inside the car that plays  -> 1 (full)
 --   camera inside ANOTHER car         -> 1 - cabin muffling (your cabin blocks the other car's stereo)
 --   camera outside every car          -> outside volume
+-- v0.8: OUTSIDE VOLUME, in % on the same scale as your music volume.
+--   auto: your volume minus a bit (100 -> 70, 80 -> 60, 50..80 -> minus 20, under 50 -> minus 10)
+local function outsideAbs()
+  if not SND.auto then return SND.outside * 100 end
+  local v = masterVolume * 100
+  local cut
+  if v > 80 then cut = 20 + (math.min(v, 100) - 80) / 20 * 10 -- 80 -> 20 less, 100 -> 30 less
+  elseif v >= 50 then cut = 20
+  else cut = 10 end
+  return math.max(v - cut, v * 0.5)
+end
+
+-- the same thing as a multiplier of what the music plays at in the cockpit (never louder than the cockpit)
+local function outsideLevel()
+  local v = masterVolume * 100
+  if v < 0.5 then return 1 end
+  return math.max(0, math.min(1, outsideAbs() / v))
+end
+
 local function envTarget(idx)
   if not SND.mix then return 1 end
   local cc = SND.camCar
-  if cc == nil then return SND.outside end
+  if cc == nil then return outsideLevel() end
   if cc == idx then return 1 end
   return 1 - SND.cabin
 end
@@ -331,7 +383,7 @@ local function destroyPlayer(s)
     needGC = true
   end
   s.player, s.loaded, s.seeked, s.vol = nil, false, false, nil
-  s.audio, s.spatialOK, s.want3D, s.env = nil, false, false, nil -- v0.6
+  s.audio, s.spatialOK, s.want3D, s.env, s.minD, s.minT = nil, false, false, nil, nil, nil -- v0.6 / v0.7
 end
 
 local function dropStream(idx)
@@ -379,17 +431,19 @@ local function createPlayer(s)
   s.want3D, s.spatialOK, s.audio = three, false, nil
 end
 
--- v0.6: switching 3D on / off needs fresh players (the mode is chosen when a player is created)
-local function recreatePlayers()
-  SND.threeD, SND.fail3D = true, 0
-  for _, s in pairs(streams) do
-    s.no3D = nil
-    destroyPlayer(s) -- the main loop creates them again on the next frame
+-- v0.6/v0.7: keep the 3D sound of a stream on its car. Returns true while that works.
+--   camera inside the playing car -> the music sits at the dashboard with a tight radius (clear direction)
+--   camera anywhere else          -> the music comes from the car body, wide radius
+local EMIT_POS, EMIT_TMP, EMIT_ZERO = vec3(), vec3(), vec3()
+local function moveEmitter(a, c, inside) -- (a plain function, so no closure is created per frame)
+  if inside then
+    c.position:addScaled(c.look, CFG.dashFwd, EMIT_TMP)
+    EMIT_TMP:addScaled(c.up, CFG.dashUp, EMIT_POS)
+  else
+    c.position:addScaled(c.up, CFG.emitHeight, EMIT_POS)
   end
+  a:setPosition(EMIT_POS, c.look, c.up, CFG.doppler > 0 and c.velocity or EMIT_ZERO)
 end
-
--- v0.6: keep the 3D sound of a stream on its car. Returns true while that works.
-local EMIT_POS, EMIT_ZERO = vec3(), vec3()
 local function placeEmitter(s, c)
   local a = s.audio
   if not a then
@@ -397,10 +451,20 @@ local function placeEmitter(s, c)
     if not okA or not ev then return false end
     a, s.audio = ev, ev
   end
-  local okP = pcall(function()
-    c.position:addScaled(c.up, CFG.emitHeight, EMIT_POS)
-    a:setPosition(EMIT_POS, c.look, c.up, CFG.doppler > 0 and c.velocity or EMIT_ZERO)
-  end)
+  local inside = (SND.camCar == s.idx)
+  local okP = pcall(moveEmitter, a, c, inside)
+  if okP then
+    -- radius: leaving the cabin widens it at once (so the volume never dips), entering narrows it smoothly
+    local target = inside and CFG.cabinMin or CFG.spatialMin
+    local cur = s.minD or CFG.spatialMin
+    local dt = math.min(0.1, now - (s.minT or now))
+    s.minT = now
+    if target >= cur then cur = target else cur = math.max(target, cur - 12 * dt) end
+    if cur ~= s.minD then
+      s.minD = cur
+      pcall(rawCall, a, 'setDistanceMin', cur)
+    end
+  end
   return okP
 end
 
@@ -628,7 +692,7 @@ local DEF_W, DEF_H = 440, 600     -- default panel size
 local MIN_W, MIN_H = 300, 330     -- smallest size the panel can be dragged to (hard limit)
 local MAX_W, MAX_H = 760, 1000    -- biggest size (also limited by the screen)
 local PANEL_TITLE    = 'IranMidNightClub'            -- big text in the panel header
-local PANEL_SUBTITLE = 'STREAM  /  MUTE  /  DISTANCE' -- small text under it (hidden when the panel is narrow)
+local PANEL_SUBTITLE = 'Creator:UrLikeMine'            -- small text under it (hidden when the panel is narrow)
 
 -- 5 themes. "Midnight Club" (blue + white, the server logo colours) is the default.
 -- light = true -> white text on accent buttons (the other themes use dark text)
@@ -983,16 +1047,15 @@ local function drawHeader(W)
   end
   if LAY.pill then drawPill(x2 - 44 - pw, y1 + 22, label, t, pw) end
 
-  -- close (x)
+  -- minimize (–): the panel shrinks into the small MUSIC button
   local cx, cy = x2 - 34, y1 + 18
   ui.setCursor(vec2(cx, cy))
-  if ui.invisibleButton('##cm_close', vec2(26, 28)) then panelOpen = false end
+  if ui.invisibleButton('##cm_min', vec2(26, 28)) then setPanelMode(2) end
   local hov = ui.itemHovered()
   hand()
   if hov then ui.drawRectFilled(vec2(cx, cy), vec2(cx + 26, cy + 28), COL.btnHover, 6) end
   local c = vec2(cx + 13, cy + 14)
-  ui.drawLine(vec2(c.x - 5, c.y - 5), vec2(c.x + 5, c.y + 5), hov and COL.text or COL.dim, 1.6)
-  ui.drawLine(vec2(c.x - 5, c.y + 5), vec2(c.x + 5, c.y - 5), hov and COL.text or COL.dim, 1.6)
+  ui.drawLine(vec2(c.x - 6, c.y + 3), vec2(c.x + 6, c.y + 3), hov and COL.text or COL.dim, 2)
 end
 
 -- ── tab bar
@@ -1221,18 +1284,28 @@ local function drawSettingsTab()
   if button('##cm_range_reset', 'Reset (' .. CFG.hearDistance .. ' m)', IX, 130, 26) then setHearDist(CFG.hearDistance) end
   cardEnd()
 
-  -- v0.6: 3D sound
-  local sndOn = SND.mix or SND.spatial
-  cardBegin('sound', '3D SOUND', sndOn and 'ON' or 'OFF', sndOn and T_OK or T_OFF)
+  -- v0.6 / v0.7: 3D sound
+  cardBegin('sound', '3D SOUND', SND.mix and 'ON' or 'OFF', SND.mix and T_OK or T_OFF)
   if toggle('##cm_mix', 'Cockpit louder, outside quieter', SND.mix, IX, IW) then
     SND.mix = not SND.mix
     saveSnd('mix', SND.mix and 1 or 0)
   end
   if SND.mix then
     gap(4)
-    local ov, _, orel = slider('##cm_outside', SND.outside * 100, 30, 100,
-      function(x) return 'Outside volume  ' .. math.floor(x + 0.5) .. '%' end, IX, IW, T_ACC)
-    if math.abs(ov - SND.outside * 100) > 0.01 then SND.outside = ov / 100 end
+    if toggle('##cm_outauto', 'Auto outside volume (follows your volume)', SND.auto, IX, IW) then
+      if SND.auto then SND.outside = math.max(0.1, math.min(1, outsideAbs() / 100)) end -- going manual: start from what auto had
+      SND.auto = not SND.auto
+      saveSnd('outAuto', SND.auto and 1 or 0)
+      if not SND.auto then saveSnd('outLevel', math.floor(SND.outside * 100 + 0.5)) end
+    end
+    gap(4)
+    local shown = math.max(10, math.min(100, outsideAbs()))
+    local ov, _, orel = slider('##cm_outside', shown, 10, 100,
+      function(x) return 'Outside volume  ' .. math.floor(x + 0.5) .. '%' .. (SND.auto and '  (auto)' or '') end, IX, IW, T_ACC)
+    if math.abs(ov - shown) > 0.01 then -- you touched it: auto goes off
+      if SND.auto then SND.auto = false; saveSnd('outAuto', 0) end
+      SND.outside = ov / 100
+    end
     if orel then saveSnd('outLevel', math.floor(orel + 0.5)) end
     gap(4)
     local cv, _, crel = slider('##cm_cabin', SND.cabin * 100, 0, 80,
@@ -1240,18 +1313,7 @@ local function drawSettingsTab()
     if math.abs(cv - SND.cabin * 100) > 0.01 then SND.cabin = cv / 100 end
     if crel then saveSnd('cabin', math.floor(crel + 0.5)) end
   end
-  gap(4)
-  if toggle('##cm_3d', '3D position (left / right, tunnels)', SND.spatial, IX, IW) then
-    SND.spatial = not SND.spatial
-    saveSnd('spatial', SND.spatial and 1 or 0)
-    recreatePlayers()
-  end
-  gap(2)
-  if toggle('##cm_fx', 'Sound rings + song name above cars', SND.fx, IX, IW) then
-    SND.fx = not SND.fx
-    saveSnd('worldFx', SND.fx and 1 or 0)
-  end
-  if SND.spatial and not SND.threeD then
+  if not SND.threeD then
     gap(2)
     textRow('3D position does not work on this PC, plain stereo is used.', T_WARN.fg, ui.Font.Small, 16)
   elseif LAY.hints then
@@ -1303,7 +1365,7 @@ local function drawSettingsTab()
   if LAY.cmds then
     cardBegin('cmds', 'CHAT COMMANDS', '/ or !', T_OFF)
     local rows = {
-      { '/menu', 'open / close (Ctrl+Shift+M)' }, { '/play <link>', 'play a link on your car' },
+      { '/menu', 'open / minimize (Ctrl+Shift+M)' }, { '/play <link>', 'play a link on your car' },
       { '/stop', 'pause (Play resumes)' }, { '/mute [ID or name]', 'mute all, or one car' },
       { '/vol 0-100', 'your music volume' }, { '/range 20-300', 'your hearing distance' },
       { '/playing', 'list cars playing music' },
@@ -1397,12 +1459,89 @@ end
 local menuKey
 pcall(function() menuKey = ui.shortcut({ key = ui.KeyIndex.M, ctrl = true, shift = true }) end)
 
+-- v0.9: the minimized state: a small floating button (drag it, click it to open the panel)
+local PILL_W, PILL_H = 112, 34
+local pillPos = nil
+local pillUserPlaced = false
+if store and tonumber(store.pillX) and tonumber(store.pillX) >= 0 and tonumber(store.pillY) and tonumber(store.pillY) >= 0 then
+  pillUserPlaced = true -- (clampPanel is defined above, positions are clamped to the screen)
+  pillPos = clampPanel(vec2(tonumber(store.pillX), tonumber(store.pillY)))
+end
+local pillDrag, pillMoved, pillDirty = false, false, false
+
+local function drawPill()
+  local W, H = PILL_W, PILL_H
+  local others = 0
+  for idx in pairs(streams) do if idx ~= 0 then others = others + 1 end end
+  local own = streams[0] ~= nil
+  local t = own and T_OK or (others > 0 and T_ACC or T_OFF)
+
+  ui.drawRectFilled(vec2(0, 0), vec2(W, H), COL.bg, 17)
+  ui.drawRect(vec2(0, 0), vec2(W, H), t.edge, 17, ui.CornerFlags.All, 1)
+
+  ui.setCursor(vec2(0, 0))
+  local clicked = ui.invisibleButton('##cm_pill', vec2(W - 28, H))
+  pillDrag = ui.itemActive()
+  local hov = ui.itemHovered()
+  hand()
+  if hov or pillDrag then ui.drawRectFilled(vec2(3, 3), vec2(W - 28, H - 3), COL.btnHover, 14) end
+  ui.drawCircleFilled(vec2(17, H / 2), 4.5, t.fg, 14)
+  ui.pushFont(ui.Font.Small)
+  local label = 'MUSIC'
+  if own then label = label .. '  ON' elseif others > 0 then label = label .. '  ' .. others end
+  ui.drawTextClipped(label, vec2(30, 0), vec2(W - 28, H), COL.text, ALIGN_L, true)
+  ui.popFont()
+
+  -- hide completely (x)
+  ui.setCursor(vec2(W - 27, 5))
+  local hide = ui.invisibleButton('##cm_pillx', vec2(22, H - 10))
+  local hh = ui.itemHovered()
+  hand()
+  if hh then ui.drawRectFilled(vec2(W - 27, 5), vec2(W - 5, H - 5), COL.btnHover, 8) end
+  local cx, cy = W - 16, H / 2
+  ui.drawLine(vec2(cx - 3.5, cy - 3.5), vec2(cx + 3.5, cy + 3.5), hh and COL.text or COL.dim, 1.4)
+  ui.drawLine(vec2(cx - 3.5, cy + 3.5), vec2(cx + 3.5, cy - 3.5), hh and COL.text or COL.dim, 1.4)
+
+  if clicked and not pillMoved then setPanelMode(1) end -- a drag is not a click
+  if not pillDrag then pillMoved = false end
+  if hide then setPanelMode(0) end
+  if not pillDrag and pillDirty then
+    pillDirty = false
+    if store and pillPos then pcall(function() store.pillX, store.pillY = pillPos.x, pillPos.y end) end
+  end
+end
+
 function script.drawUI()
   if menuKey then
-    local okK, hit = pcall(function() return menuKey() end)
-    if okK and hit then panelOpen = not panelOpen end
+    local okK, hit = pcall(menuKey)
+    if okK and hit then setPanelMode(panelMode == 1 and 2 or 1) end
   end
-  if not panelOpen then dragActive, resizeActive = false, false return end
+  if panelMode == 0 then dragActive, resizeActive, pillDrag = false, false, false return end
+
+  if panelMode == 2 then
+    dragActive, resizeActive = false, false
+    if pillRelayout and not pillUserPlaced or not pillPos then
+      pillRelayout = false
+      pillPos = clampPanel(vec2(panelPos.x + panelW - PILL_W - 6, panelPos.y + 6))
+    end
+    if pillDrag then -- moving the button: same trick as the panel (applied before the window is opened)
+      local d = ui.mouseDelta()
+      if d.x ~= 0 or d.y ~= 0 then
+        pillPos, pillMoved, pillDirty, pillUserPlaced = clampPanel(pillPos + d), true, true, true
+      end
+    end
+    ui.pushStyleColor(ui.StyleColor.WindowBg, COL.clear)
+    ui.pushStyleColor(ui.StyleColor.Border, COL.clear)
+    local okP, errP = pcall(ui.toolWindow, 'CarMusicPill', pillPos, vec2(PILL_W, PILL_H), true, true, drawPill)
+    ui.popStyleColor(2)
+    if not okP and not uiErrLogged then
+      uiErrLogged = true
+      ac.log('[CarMusic] button error: ' .. tostring(errP))
+    end
+    return
+  end
+
+  pillDrag = false
   applyPanelMotion()
   ui.pushStyleColor(ui.StyleColor.WindowBg, COL.clear)
   ui.pushStyleColor(ui.StyleColor.Border, COL.clear)
@@ -1411,49 +1550,6 @@ function script.drawUI()
   if not ok and not uiErrLogged then
     uiErrLogged = true
     ac.log('[CarMusic] window error: ' .. tostring(err))
-  end
-end
-
--- ───────────────────────────── in-world effect (v0.6) ─────────────────────────────
--- Sound rings on the ground around a car that plays music + the song name above it.
--- Drawn in script.draw3D. The rings pulse at a fixed rhythm (the audio is not analysed).
-local worldErrLogged = false
-local RING_N, WORLD_UP = 3, vec3(0, 1, 0)
-
-local function drawWorld()
-  local listener = listenerPosition()
-  local ac1, ac2, ac3 = ACC.r, ACC.g, ACC.b
-  for idx, s in pairs(streams) do
-    -- only for music you can really hear, and not around the car you are sitting in
-    if s.player and s.loaded and (s.vol or 0) > 0.02 and SND.camCar ~= idx and not (globalMute or mutedCars[idx]) then
-      local c = ac.getCar(idx)
-      if c then
-        local d = c.position:distance(listener)
-        local fade = 1 - math.max(0, math.min(1, (d - 15) / math.max(10, CFG.fxRange - 15)))
-        if fade > 0.01 then
-          local ground = c.position + vec3(0, 0.07, 0)
-          for k = 0, RING_N - 1 do
-            local ph = (now * 0.8 + k / RING_N) % 1
-            local a = (1 - ph) ^ 1.6 * 0.75 * fade
-            render.circle(ground, WORLD_UP, 1.4 + ph * 4.2, rgbm(0, 0, 0, 0), rgbm(ac1 * 2, ac2 * 2, ac3 * 2, a))
-          end
-        end
-        if d < CFG.labelRange then
-          s.name = s.name or trackName(s.url)
-          local lf = 1 - math.max(0, math.min(1, (d - CFG.labelRange * 0.6) / (CFG.labelRange * 0.4)))
-          render.debugText(c.position + vec3(0, 2.1, 0), s.name, rgbm(1.5, 1.7, 2.2, lf), 1)
-        end
-      end
-    end
-  end
-end
-
-function script.draw3D()
-  if not SND.fx or next(streams) == nil then return end
-  local ok, err = pcall(drawWorld)
-  if not ok and not worldErrLogged then
-    worldErrLogged = true
-    ac.log('[CarMusic] in-world effect error (it will keep trying): ' .. tostring(err))
   end
 end
 
@@ -1500,7 +1596,7 @@ local function handleCommand(text)
     pauseOwn()
 
   elseif cmd == 'menu' then
-    panelOpen = not panelOpen
+    setPanelMode(panelMode == 1 and 2 or 1)
 
   elseif cmd == 'mute' then
     if arg == '' then
@@ -1547,11 +1643,12 @@ local okChat, errChat = pcall(function() ac.onChatMessage(function(message, send
   log('chat', senderCarIndex, message)
   local cmd = message:match('^%s*[/!](%a+)')
   if not cmd or not COMMANDS[cmd:lower()] then return false end
-  if senderCarIndex == 0 then handleCommand(message) end -- only act on OUR OWN typed commands
-  return true -- hide the command text from the chat window
+  if senderCarIndex ~= 0 then return false end -- v0.9.1: other players' messages stay visible
+  handleCommand(message) -- only act on OUR OWN typed commands
+  return true -- hide our own command text from the chat window
 end) end)
 if not okChat then ac.log('[CarMusic] could not hook the chat (chat commands are off): ' .. tostring(errChat)) end
-ac.log(string.format('[CarMusic] v0.6 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
+ac.log(string.format('[CarMusic] v0.9.1 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
   okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED', SND.spatial and 'on' or 'off'))
 
 -- ───────────────────────────── main loop ─────────────────────────────
