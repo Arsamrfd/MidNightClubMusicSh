@@ -1,5 +1,76 @@
 --[[
-CarMusic v0.9.1 — CSP *online script* for Assetto Corsa (server-delivered)
+CarMusic v0.15 — CSP *online script* for Assetto Corsa (server-delivered)
+
+v0.15 (SONGS tab = playlist):
+  - New tab "Songs": add a song by pasting its link, up to HUD.max (20). ONLY THE LINK is saved (on your PC); the title is
+    read from the link. It is the same list the heart button on the Music tab fills.
+  - Click a song to play it. Hover a song and two icons appear: edit (change the link) and delete.
+  - Next / Previous (HUD buttons) use this list.
+  - When a song ends (and repeat is OFF) the next song of the list starts, after the last one the list starts again.
+    Also when the song you played from the Music tab is not in the list: then the first song of the list is next.
+    With repeat ON the same song loops, as before. Nothing is saved yet = the song just ends, as before.
+  - A link that plays nothing for 30 s (CFG.loadTimeout) is dead: it is marked "failed" in the list and the next song starts.
+    Songs marked failed are skipped by the automatic "next" for 5 minutes. If every song is dead it stops (no endless loop).
+
+v0.14 (bug fixes + usability, from a code audit):
+  - LONG LINKS: the network message only holds 155 characters, so links with Persian / Arabic file names (6 characters per
+    letter when encoded) were rejected. Now a link that does not fit is sent in a compact form (letters as plain UTF-8,
+    "https://" left out) and expanded again on the other side. Links up to CFG.maxUrlLong (400) are accepted.
+    If it still does not fit you get a clear message. Short links are sent exactly as before.
+  - The round HUD button PLAYS the link you pasted when it is a different valid link (it used to pause the current song).
+  - The last 0.4 s of every song were cut when repeat is off (now 0.15 s, only repeat uses the early 0.4 s).
+  - A song whose owner stopped but whose "stop" message got lost (or who crashed) no longer plays on forever:
+    a car silent for CFG.staleAfter (45 s, the heartbeat is every 12 s) is dropped.
+  - A mute belonged to the car SLOT: when that player left, the next driver in the slot was muted too. Mutes now end when the
+    player leaves or a different driver sits in the slot.
+  - /solo accepts names too, says so when the car is not playing (it used to end the solo silently), and muting the player you
+    solo ends the solo.
+  - The HUD said "Loading..." while your song played fine but your camera was far from your car; the Mute tab could show a
+    stale "loading..." after a slot was lost.
+  - Hiding the panel with the x now tells you how to get it back (/menu or Ctrl+Shift+M).
+
+v0.13 (performance hardening, all on the listener's side, nothing changes on the network):
+  - A song that is slow to start (CFG.slotGrace, 8 s) or has failed no longer blocks a "slot": the next closest working
+    song takes it. The slow one keeps trying in the background. A link that failed before only gets a slot when one is free.
+  - A car that changes song again within CFG.songCooldown (3 s) is not followed every time: only the LATEST song is opened,
+    when the cooldown is over (it is started at the right position). Before, every change opened a new stream.
+  - New streams are opened at most one per CFG.createGap (0.5 s) (your own song is never delayed).
+  - A car that becomes closer only takes a slot from a song that is already playing after being closer for
+    CFG.slotDwell (3 s). Your own car and the car you sit in take it at once.
+  - Freeing closed streams (garbage collection) is done in small steps over a few frames, not one big collect.
+
+v0.12 (volumes + solo):
+  - Default volume is 65 % for everyone: the MASTER volume slider AND the per-player volume slider (Mute tab).
+    Anything a player changes is saved and stays: the master volume on this PC, the per-player volumes by driver
+    name (so a friend keeps your 40 % next session). Players who had never touched the master volume (old default 80)
+    are moved to 65. Change the defaults with CFG.defVolume / CFG.defCarGain.
+    Note: the two multiply, 65 % x 65 % is about 42 % of full level.
+  - SOLO tick on every player's name (Mute tab, or /solo <id>): you hear ONLY that player, from anywhere on the map
+    (plain stereo, full level, distance and the 3 songs limit do not apply to it). Untick to hear everyone again.
+    It ends by itself when that player stops their music. Only changes what you hear.
+
+v0.11 (crowded places, e.g. a pit full of music):
+  - Only the CLOSEST songs are heard at once. Default 2, every player can set 1..5 in Settings > CROWDED PLACES
+    (or /songs 1-5); the server owner changes the default with CFG.defMaxSongs.
+  - Priority: the car your camera is in, then your own car, then the closest cars. A song that already has a slot keeps it
+    unless another car is clearly closer (CFG.slotKeep), so two neighbouring cars do not swap all the time.
+  - The song in 2nd place plays quieter (CFG.rankDuck). Songs fade in / out when slots change (no sudden cuts).
+  - Songs over the limit are not streamed at all (saves bandwidth), they show as "over limit" in the Mute tab.
+  - Purely local: the network message is unchanged.
+
+v0.10 (UI + repeat): the Music tab is now a PLAYER.
+  - The LIVE tiles (volume / range / cars playing), the NOW PLAYING card and the Play / Stop buttons are gone.
+    In their place is a player HUD: song title, small line under it (host / status), heart, previous, play / pause,
+    next, repeat, a seek bar you can DRAG (the song jumps when you let go) and the time on both ends.
+  - Under the HUD there is only the link box: paste a link, press Enter or the play button.
+  - REPEAT (button on the right of the HUD, saved): when the song ends it starts again instead of stopping.
+    Listeners loop with you (the owner sends a "jump to 0" message, the network message itself is unchanged).
+  - HEART saves the current song to your own list (max HUD.max songs, kept on your PC).
+    NEXT plays the next saved song, PREVIOUS restarts the song (or goes to the previous saved song
+    when you are in the first 3 seconds).
+  - When a song ends with repeat off, the HUD keeps showing it, paused at 0:00, so one press on play plays it again.
+
+v0.9.2: the default music volume for new players is 80 % (players who already saved a volume keep theirs).
 
 v0.9.1: bug fixes (other players' chat is no longer hidden, less work per frame).
 
@@ -45,8 +116,7 @@ v0.5 (UI only, the music / network code is unchanged):
 
 Control panel: open / minimize it with the chat command /menu (or !menu). Drag it by the header,
 its position is saved. Three tabs:
-  Music    = live tiles (volume / range / cars playing), now playing + seek bar, link box,
-             Play / Stop (Stop keeps the position, Play resumes), volume
+  Music    = player HUD (title, seek bar, prev / play-pause / next, heart, repeat), link box, volume
   Mute     = mute-all switch + every car that is playing, each with its own Mute switch and volume
   Settings = hearing distance, notifications, theme colour, chat command list
 
@@ -58,6 +128,8 @@ Chat commands still work (typed by the player; '/' or '!' prefix both work):
   /mute <ID or name>          toggle: mute one car's music for you (local only)
   /vol <0-100>                your personal master volume for car music
   /range <20-300>             your hearing distance in metres (music is silent beyond it)
+  /songs <1-5>                how many songs you hear at once (the closest ones)
+  /solo <id or name>          hear only that player (from anywhere), /solo again ends it
   /playing                    list cars that are playing music (with IDs)
 
 How it works:
@@ -100,10 +172,11 @@ local CFG = {
   curvePower      = 2,    -- 1 = linear falloff, 2 = faster/more natural falloff
   heartbeat       = 12,   -- s : owner re-broadcasts the playback position
   driftTolerance  = 4,    -- s : re-seek if a listener is off by more than this
-  loadTimeout     = 25,   -- s : give up if a link doesn't start in this time
+  loadTimeout     = 30,   -- s : a link that plays nothing for this long is dead (own song: skip to the next one)
   retryDelay      = 30,   -- s : wait before retrying a failed link
   maxRetries      = 3,    -- v0.2: listeners stop trying a link after this many failures (owner: 1)
-  maxUrlLength    = 155,  -- chars (network message limit is 175 bytes total; keep string(160) below in sync)
+  maxUrlLength    = 155,  -- bytes that fit in ONE network message (limit is 175 bytes in total; keep string(160) below in sync)
+  maxUrlLong      = 400,  -- v0.14: longest link accepted. Longer than maxUrlLength is sent in a compact form (see HUD.wireUrl)
   allowedHosts    = {},   -- {} = any host. e.g. { 'cdn.myserver.com', 'files.catbox.moe' }
   blockPrivateHosts = true, -- v0.2: refuse localhost / LAN IPs (stops people poking your router via a "song" link)
   debug           = false, -- verbose logging into the CSP log
@@ -120,6 +193,25 @@ local CFG = {
   cabinMin        = 2,    -- m : 3D radius while the camera is inside the playing car (smaller = clearer direction)
   dashFwd         = 0.55, -- m : in the cockpit the music sits this far ahead of the car's centre ...
   dashUp          = 0.40, -- m : ... and this high (about where a dashboard / speakers are)
+
+  -- v0.11: crowded places
+  defMaxSongs     = 2,    -- default for "songs heard at once" (every player can change theirs: 1..5)
+  rankDuck        = 0.5,  -- the 2nd, 3rd ... song plays at this part of the volume (the closest one is at 1)
+  slotKeep        = 6,    -- m : a song that has a slot keeps it unless another car is this much closer
+  slotFade        = 2.5,  -- how fast songs fade in / out when slots change (per second; 2.5 = about 0.4 s)
+
+  -- v0.12: default volumes (percent / 0..1). A player's own choice is saved and wins over these.
+  defVolume       = 65,   -- master volume slider
+  defCarGain      = 0.65, -- per-player volume slider (Mute tab)
+
+  -- v0.13: performance hardening
+  slotGrace       = 8,    -- s : a song still not playing after this long stops blocking a slot (it keeps loading)
+  songCooldown    = 3,    -- s : a car that changes song faster than this: only the latest song is opened, after the cooldown
+  createGap       = 0.5,  -- s : open at most one new stream per this time
+  slotDwell       = 3,    -- s : a closer car must stay closer this long before it replaces a song that is playing
+
+  -- v0.14
+  staleAfter      = 45,   -- s : a car we heard nothing from for this long (the heartbeat is every 12 s) is not playing any more
 }
 
 -- ───────────────────────────── state ─────────────────────────────
@@ -132,14 +224,17 @@ local globalMute = false
 local now = 0           -- script clock in seconds
 local heartbeatTimer = 0
 local lastPlayAt = -10
-local resumeUrl, resumePos = nil, nil  -- v0.3: where Stop left off, so Play can resume
+local resumeUrl, resumePos, resumeDur = nil, nil, nil  -- v0.3: where pause left off, so play can resume (v0.10: + song length for the HUD bar)
 local musicEvent        -- assigned below (ac.OnlineEvent send function)
 
 -- v0.2: UI state + persistent settings (volume and last link survive restarts)
 local store = nil
-pcall(function() store = ac.storage({ volume = 100, lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600,
-  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin }) end)
-local masterVolume = ((store and tonumber(store.volume)) or 100) / 100
+pcall(function() store = ac.storage({ volume = CFG.defVolume, volSet = 0, gains = '', lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600,
+  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin, rep = 0, favs = '', maxSongs = CFG.defMaxSongs }) end)
+-- v0.12: 65 % unless the player chose a value themselves (volSet = 1, or a saved value that is not the old default 80)
+local savedVol = store and tonumber(store.volume)
+local keepVol = store and (tonumber(store.volSet) == 1 or (savedVol and savedVol ~= 80))
+local masterVolume = ((keepVol and savedVol) or CFG.defVolume) / 100
 local hearDist = math.max(CFG.minHear, math.min(CFG.maxHear, (store and tonumber(store.hearDist)) or CFG.hearDistance))
 local notifyNearby = not (store and tonumber(store.notify) == 0) -- v0.4: message when a nearby car starts music
 
@@ -154,6 +249,17 @@ local SND = {
   threeD  = true,  -- set to false when we found out that 3D players can not be positioned on this PC
   fail3D  = 0,
 }
+-- v0.10: player HUD state (repeat switch + saved songs). Its functions are defined further down.
+local HUD = { repeatOn = (store and tonumber(store.rep) == 1) or false, favs = {}, max = 20, maxChars = 7000,
+  -- v0.15: song list tab
+  dead = {}, titles = {}, addText = '', editIdx = nil, editText = '', editFocus = false,
+  -- v0.11: songs heard at once + the list used to rank the streams
+  maxSongs = math.max(1, math.min(5, math.floor((store and tonumber(store.maxSongs)) or CFG.defMaxSongs))), slotList = {}, slotT = 0,
+  -- v0.13
+  deferred = {}, lastCreate = -10, gcLeft = 0, gcFrames = 0,
+  -- v0.14
+  muteNames = {}, cleanT = 0 }
+HUD.cmp = function(a, b) return a.key < b.key end
 -- v0.9: panel mode: 1 = open, 2 = minimized to a small MUSIC button (default), 0 = hidden (only /menu brings it back)
 local panelMode = 2
 if store and tonumber(store.panelMode) and tonumber(store.panelMode) >= 0 and tonumber(store.panelMode) <= 2 then
@@ -168,7 +274,7 @@ end
 local uiText = (store and type(store.lastUrl) == 'string') and store.lastUrl or ''
 local uiMsg, uiMsgT = '', -100
 local uiErrLogged = false
-local uiTab = 'music' -- 'music' | 'mute' | 'settings'
+local uiTab = 'music' -- 'music' | 'songs' | 'mute' | 'settings'
 local needGC, lastGC = false, 0
 
 -- ───────────────────────────── helpers ─────────────────────────────
@@ -229,8 +335,8 @@ end
 -- v0.2.1: returns nil if the link is fine, otherwise a short reason
 local function urlProblem(url)
   if type(url) ~= 'string' or #url < 10 then return 'link is empty or too short' end
-  if #url > CFG.maxUrlLength then
-    return string.format('link is too long (%d characters, max %d)', #url, CFG.maxUrlLength)
+  if #url > CFG.maxUrlLong then
+    return string.format('link is too long (%d characters, max %d)', #url, CFG.maxUrlLong)
   end
   if url:find('[%c%s]') then return 'link contains spaces or line breaks' end
   -- only http(s): blocks file:// and \\server\share paths on other people's PCs
@@ -256,6 +362,70 @@ end
 
 local function validUrl(url)
   return urlProblem(url) == nil
+end
+
+-- v0.14: LONG LINKS. One network message holds CFG.maxUrlLength (155) bytes. A link that is longer is sent in a compact form:
+--   "~s" or "~h" (= https / http) + the rest of the link, where %XX groups that form valid UTF-8 letters (Persian, Arabic ...)
+--   are written as the real letters: 6 characters per letter become 2 bytes. The receiver turns it back (HUD.expandUrl).
+-- Short links are never touched, so nothing changes for them.
+local function utf8Run(bytes) -- true if bytes is a row of complete, valid multi-byte UTF-8 letters
+  local i, n = 1, #bytes
+  while i <= n do
+    local b = bytes:byte(i)
+    local len = (b >= 0xC2 and b <= 0xDF) and 2 or (b >= 0xE0 and b <= 0xEF) and 3 or (b >= 0xF0 and b <= 0xF4) and 4 or 0
+    if len == 0 or i + len - 1 > n then return false end
+    for k = 1, len - 1 do
+      local c = bytes:byte(i + k)
+      if c < 0x80 or c > 0xBF then return false end
+    end
+    i = i + len
+  end
+  return true
+end
+
+local function squeezeUrl(s)
+  local out, i, n = {}, 1, #s
+  while i <= n do
+    local j, run = i, {}
+    while s:sub(j, j) == '%' and s:sub(j + 1, j + 2):match('^%x%x$') and tonumber(s:sub(j + 1, j + 2), 16) >= 0x80 do
+      run[#run + 1] = string.char(tonumber(s:sub(j + 1, j + 2), 16))
+      j = j + 3
+    end
+    if #run > 0 then
+      local bytes = table.concat(run)
+      out[#out + 1] = utf8Run(bytes) and bytes or s:sub(i, j - 1) -- not valid UTF-8: leave it encoded
+      i = j
+    else
+      out[#out + 1] = s:sub(i, i)
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+-- what is sent over the network for this link (nil = it does not fit even in the compact form)
+function HUD.wireUrl(url)
+  if #url <= CFG.maxUrlLength then return url end
+  local scheme, rest = url:match('^(https?)://(.*)$')
+  if not scheme then return nil end
+  local wire = '~' .. (scheme == 'https' and 's' or 'h') .. squeezeUrl(rest)
+  if #wire > CFG.maxUrlLength then return nil end
+  return wire
+end
+
+function HUD.expandUrl(w)
+  if type(w) ~= 'string' or w:sub(1, 1) ~= '~' then return w end
+  local sc, rest = w:match('^~([sh])(.*)$')
+  if not sc then return w end -- not a valid compact link: urlProblem() rejects it
+  rest = rest:gsub('[\128-\255]', function(ch) return string.format('%%%02X', ch:byte()) end)
+  return (sc == 's' and 'https://' or 'http://') .. rest
+end
+
+-- v0.10: saved songs (heart). Stored as one text, links separated by a space (links can not contain spaces).
+if store and type(store.favs) == 'string' then
+  for u in store.favs:gmatch('%S+') do
+    if #HUD.favs < HUD.max and validUrl(u) then HUD.favs[#HUD.favs + 1] = u end
+  end
 end
 
 local function listenerPosition()
@@ -370,7 +540,7 @@ local function dropDist() return hearDist + CFG.dropExtra end
 
 local function setMasterVolume(pct, persist) -- persist == false: only change it in memory (slider drag)
   masterVolume = math.max(0, math.min(100, pct)) / 100
-  if store and persist ~= false then pcall(function() store.volume = math.floor(masterVolume * 100 + 0.5) end) end
+  if store and persist ~= false then pcall(function() store.volume = math.floor(masterVolume * 100 + 0.5) store.volSet = 1 end) end
 end
 
 -- ───────────────────────────── player lifecycle ─────────────────────────────
@@ -381,6 +551,7 @@ local function destroyPlayer(s)
     call(s.player, 'setVolume', 0)
     call(s.player, 'pause')
     needGC = true
+    s.status = nil -- v0.14: no player: no stale "loading..." / "playing" label
   end
   s.player, s.loaded, s.seeked, s.vol = nil, false, false, nil
   s.audio, s.spatialOK, s.want3D, s.env, s.minD, s.minT = nil, false, false, nil, nil, nil -- v0.6 / v0.7
@@ -415,7 +586,7 @@ local function makePlayer(url, three)
 end
 
 local function createPlayer(s)
-  local three = SND.spatial and SND.threeD and not s.no3D
+  local three = SND.spatial and SND.threeD and not s.no3D and HUD.solo ~= s.idx -- v0.12: solo = plain stereo
   local ok, p = pcall(makePlayer, s.url, three)
   if not ok and three then -- 3D not supported: plain stereo instead of no music
     log('3D player failed, using plain stereo:', p)
@@ -429,6 +600,8 @@ local function createPlayer(s)
   end
   s.player, s.loaded, s.seeked, s.vol, s.createdAt, s.status = p, false, false, nil, now, 'loading'
   s.want3D, s.spatialOK, s.audio = three, false, nil
+  s.slotGain = 0 -- v0.11: fades in
+  s.soloMode = HUD.solo == s.idx -- v0.12: made as a solo player (flat stereo)
 end
 
 -- v0.6/v0.7: keep the 3D sound of a stream on its car. Returns true while that works.
@@ -472,7 +645,7 @@ end
 local function sendState(force)
   local s = streams[0]
   if not (s and s.owner and musicEvent) then return end
-  musicEvent({ cmd = force and 3 or 1, offset = streamPosition(s), url = s.url }, true) -- true = also repeat for newly connected players
+  musicEvent({ cmd = force and 3 or 1, offset = streamPosition(s), url = HUD.wireUrl(s.url) or '' }, true) -- true = also repeat for newly connected players
 end
 
 local function stopOwn(silent)
@@ -481,34 +654,43 @@ local function stopOwn(silent)
     return
   end
   dropStream(0)
-  resumeUrl, resumePos = nil, nil
+  HUD.pending = nil
+  resumeUrl, resumePos, resumeDur = nil, nil, nil
   if musicEvent then musicEvent({ cmd = 2, offset = 0, url = '' }, true) end
   if not silent then notify('Music stopped.') end
 end
 
 local function startOwn(url, offset)
-  if now - lastPlayAt < 1 then return end
+  if not HUD.wireUrl(url) then -- v0.14: does not fit in a network message even in the compact form: nobody else could hear it
+    notify('This link is too long to share (even compressed). Please use a shorter link.')
+    return
+  end
+  -- v0.10: listeners drop new links that come faster than ~1 s apart, so a start that is too soon waits (see script.update)
+  if now - lastPlayAt < 1 then HUD.pending = { url, offset or 0 } return end
+  HUD.pending = nil
   lastPlayAt = now
   offset = offset or 0
   dropStream(0)
-  resumeUrl, resumePos = nil, nil
+  resumeUrl, resumePos, resumeDur = nil, nil, nil
   streams[0] = { url = url, base = offset, t0 = now, owner = true, idx = 0, startOffset = offset }
+  HUD.slotT = 0 -- v0.11: rank the songs again right away
   heartbeatTimer = 0
   sendState()
-  notify(offset > 2 and ('Resuming at ' .. fmtTime(offset) .. '...') or 'Loading music... (Stop pauses, Play resumes)')
+  notify(offset > 2 and ('Resuming at ' .. fmtTime(offset) .. '...') or 'Loading music...')
 end
 
 -- v0.3: Stop = pause. Listeners are told to stop, we remember the position.
 local function pauseOwn()
   local s = streams[0]
   if not (s and s.owner) then
-    notify(resumeUrl and 'Already stopped. Press Play to resume.' or 'Nothing is playing.')
+    HUD.pending = nil
+    notify(resumeUrl and 'Already paused. Press play to resume.' or 'Nothing is playing.')
     return
   end
-  local url, pos = s.url, streamPosition(s)
+  local url, pos, dur = s.url, streamPosition(s), s.dur
   stopOwn(true)
-  resumeUrl, resumePos = url, pos
-  notify('Stopped at ' .. fmtTime(pos) .. '. Press Play to resume.')
+  resumeUrl, resumePos, resumeDur = url, pos, dur
+  notify('Paused at ' .. fmtTime(pos) .. '.')
 end
 
 -- v0.3: jump to a time in the current song (own music only)
@@ -518,7 +700,7 @@ local function seekOwn(t)
   t = math.max(0, math.min(t, s.dur - 1))
   s.base, s.t0 = t, now
   s.seekHoldUntil = now + 6 -- don't let the (still old) player position overwrite our clock (FIX: 0.7 s was too short for a web stream)
-  if s.player and s.loaded then call(s.player, 'setCurrentTime', t) end
+  if s.player and s.loaded then HUD.seekPlayer(s.player, t) end
   heartbeatTimer = 0
   sendState(true) -- cmd 3: listeners jump right away instead of waiting for the drift check
 end
@@ -529,6 +711,302 @@ local function playLink(url)
   if own and own.url == url then notify('Already playing this link.') return end
   local offset = (resumeUrl == url and resumePos) or 0
   startOwn(url, offset)
+end
+
+-- ───────────────────────────── v0.10: player logic (repeat, saved songs, prev / next) ─────────────────────────────
+-- seek a player AND make sure it plays: a stream that already reached its end has to be started again
+function HUD.seekPlayer(p, t)
+  if not p then return end
+  call(p, 'setCurrentTime', t)
+  if call(p, 'playing') == false then call(p, 'play') end
+end
+
+-- our song reached its end and REPEAT is on: start it again. Listeners get the usual "jump" message (cmd 3, offset 0).
+function HUD.loopOwn(s)
+  s.base, s.t0 = 0, now
+  s.seekHoldUntil = now + 6         -- ignore the old (end of song) player position for a while
+  s.loopHold, s.loopVerify = now + 2.5, now + 2 -- (verify BEFORE the hold ends, else a failed loop would keep postponing its own check)
+  if s.player and s.loaded then HUD.seekPlayer(s.player, 0) end
+  heartbeatTimer = 0
+  sendState(true)
+end
+
+-- 2 s after a loop: if the player did not really start over (some streams ignore a seek after the end), reopen the stream
+function HUD.verifyLoop(s)
+  s.loopVerify = nil
+  local p = s.player
+  if not p then return end
+  if call(p, 'seeking') == true and (s.loopWait or 0) < 4 then -- a slow stream is still busy seeking: look again in a second
+    s.loopWait, s.loopVerify = (s.loopWait or 0) + 1, now + 1
+    return
+  end
+  s.loopWait = nil
+  local ct = call(p, 'currentTime')
+  if call(p, 'ended') == true or (ct and ct - streamPosition(s) > 4) then
+    log('repeat: the player did not restart, reopening the stream')
+    s.base, s.t0 = 0, now
+    destroyPlayer(s) -- created again on the next frame, seeks to our clock (about 0) once loaded
+  end
+end
+
+-- our song reached its end and REPEAT is off: stop, but keep it in the HUD (paused at 0:00) so play starts it again
+function HUD.finishOwn(s)
+  local url, dur = s.url, s.dur
+  local nxt = HUD.nextIndex(url, true) -- v0.15: the next song of the saved list, if there is one
+  stopOwn(true)
+  if nxt then
+    notify('Next song: ' .. HUD.titleOf(HUD.favs[nxt]))
+    HUD.queueFav(nxt)
+    return
+  end
+  resumeUrl, resumePos, resumeDur = url, 0, dur
+  notify('Song finished.')
+end
+
+-- v0.15: index of the song that follows `url` in the saved list (wraps around). If `url` is not in the list: the first song.
+-- nil when there is nothing else to play (empty list, or `url` is the only song). skipDead: skip songs that failed lately.
+function HUD.nextIndex(url, skipDead)
+  local n = #HUD.favs
+  if n == 0 then return nil end
+  local i = HUD.favIndex(url or '')
+  for step = 1, n do
+    local k = ((i or 0) + step - 1) % n + 1
+    if k ~= i and not (skipDead and HUD.isDead(HUD.favs[k])) then return k end
+  end
+  return nil
+end
+
+function HUD.isDead(url)
+  local t = HUD.dead[url]
+  return t ~= nil and now - t < 300
+end
+
+-- v0.15: start a saved song from inside the per-frame loop. NOT with startOwn: adding a stream there, while the loop walks
+-- over `streams`, is not allowed in Lua. HUD.pending is started by script.update, outside the loop.
+function HUD.queueFav(i)
+  local u = HUD.favs[i]
+  if not u then return end
+  uiText = u
+  if store then pcall(function() store.lastUrl = u end) end
+  HUD.pending = { u, 0 }
+end
+
+-- v0.15: our own song never started (dead link): mark it, tell the others to stop, play the next song of the list
+function HUD.ownFailed(s, why)
+  local url = s.url
+  HUD.dead[url] = now
+  stopOwn(true)
+  local nxt = HUD.nextIndex(url, true)
+  if nxt then
+    notify(string.format('That link is dead (%s). Next song: %s', why, HUD.titleOf(HUD.favs[nxt])))
+    HUD.queueFav(nxt)
+  else
+    notify('Could not load that link. Is it a direct audio link (mp3 / aac / radio stream)?')
+  end
+end
+
+function HUD.favIndex(url)
+  for i = 1, #HUD.favs do if HUD.favs[i] == url then return i end end
+end
+
+function HUD.saveFavs()
+  if store then pcall(function() store.favs = table.concat(HUD.favs, ' ') end) end
+end
+
+-- link of the song the HUD is showing (playing or paused)
+function HUD.current()
+  local s = streams[0]
+  if s then return s.url end
+  return resumeUrl
+end
+
+function HUD.toggleFav()
+  local u = HUD.current()
+  if not u then notify('Play a song first, then tap the heart to save it.') return end
+  local i = HUD.favIndex(u)
+  if i then
+    table.remove(HUD.favs, i)
+    notify('Removed from your saved songs.')
+  else
+    if #HUD.favs >= HUD.max then notify('Your saved list is full (' .. HUD.max .. ' songs). Remove one first.') return end
+    HUD.favs[#HUD.favs + 1] = u
+    notify('Saved to your Songs list.')
+  end
+  HUD.editIdx = nil
+  HUD.saveFavs()
+end
+
+function HUD.toggleRepeat()
+  HUD.repeatOn = not HUD.repeatOn
+  if store then pcall(function() store.rep = HUD.repeatOn and 1 or 0 end) end
+  notify(HUD.repeatOn and 'Repeat on: the song starts again when it ends.' or 'Repeat off.')
+end
+
+-- play whatever is in the link box (Enter key)
+-- a DIFFERENT valid link is waiting in the link box while a song plays? (then the round button plays it instead of pausing)
+function HUD.boxNew()
+  local own = streams[0]
+  if not own then return nil end
+  local u = (uiText or ''):match('^%s*(.-)%s*$')
+  if u ~= '' and u ~= own.url and validUrl(u) then return u end
+  return nil
+end
+
+function HUD.playBox()
+  local u = (uiText or ''):match('^%s*(.-)%s*$')
+  local prob = urlProblem(u)
+  if prob then notify('Link rejected: ' .. prob) return end
+  if store then pcall(function() store.lastUrl = u end) end
+  playLink(u)
+end
+
+-- big round button: pause when playing, otherwise play the link in the box, otherwise resume the paused song
+function HUD.playPause()
+  if HUD.pending then return end -- a start is already waiting for its turn (under a second)
+  if streams[0] and not HUD.boxNew() then pauseOwn() return end
+  local u = (uiText or ''):match('^%s*(.-)%s*$')
+  if u ~= '' and u ~= resumeUrl then HUD.playBox()
+  elseif resumeUrl then playLink(resumeUrl)
+  else notify('Paste a direct audio link first.') end
+end
+
+function HUD.playFav(i)
+  local u = HUD.favs[i]
+  if not u then return end
+  uiText = u
+  if store then pcall(function() store.lastUrl = u end) end
+  startOwn(u, 0)
+end
+
+function HUD.restart()
+  local s = streams[0]
+  if s then
+    if s.dur and s.seekable then seekOwn(0) else startOwn(s.url, 0) end
+  elseif resumeUrl then
+    resumePos = 0
+  end
+end
+
+function HUD.nextSong()
+  if #HUD.favs == 0 then notify('Your Songs list is empty. Add links in the Songs tab (or tap the heart).') return end
+  local i = HUD.favIndex(HUD.current() or '')
+  HUD.playFav(i and (i % #HUD.favs + 1) or 1)
+end
+
+function HUD.prevSong()
+  local s = streams[0]
+  local pos = s and streamPosition(s) or resumePos or 0
+  local i = HUD.favIndex(HUD.current() or '')
+  if pos > 3 or not i or #HUD.favs < 2 then HUD.restart() return end
+  HUD.playFav((i - 2) % #HUD.favs + 1)
+end
+
+-- ───────────────────────────── v0.12: solo + per-player volume ─────────────────────────────
+-- v0.14: a mute belongs to the PERSON, not to the car slot. The driver's name is remembered; script.update ends the mute
+-- when that player leaves or another driver sits in the slot (slots are reused all the time on a server).
+function HUD.setMute(idx, on)
+  if on then
+    mutedCars[idx] = true
+    HUD.muteNames[idx] = driverName(idx)
+    if HUD.solo == idx then HUD.solo = nil end -- muting the player you solo ends the solo
+  else
+    mutedCars[idx], HUD.muteNames[idx] = nil, nil
+  end
+end
+
+-- Per-player volume: saved by DRIVER NAME (car numbers change between sessions). carGain[idx] reads it, default CFG.defCarGain.
+HUD.gains = {}
+function HUD.encName(n) return (n:gsub('[^%w]', function(ch) return string.format('%%%02X', ch:byte()) end)) end
+function HUD.decName(n) return (n:gsub('%%(%x%x)', function(h) return string.char(tonumber(h, 16)) end)) end
+if store and type(store.gains) == 'string' then
+  for k, v in store.gains:gmatch('([^;=]+)=(%d+)') do HUD.gains[HUD.decName(k)] = math.min(100, tonumber(v)) / 100 end
+end
+setmetatable(carGain, { __index = function(_, idx) return HUD.gains[driverName(idx)] or CFG.defCarGain end })
+
+function HUD.setGain(idx, g) HUD.gains[driverName(idx)] = math.max(0, math.min(1, g)) end
+
+function HUD.saveGains() -- only values that differ from the default need to be stored
+  local t, n = {}, 0
+  for name, g in pairs(HUD.gains) do
+    if n < 100 and not name:match('^car %d+$') and math.abs(g - CFG.defCarGain) > 0.005 then
+      n = n + 1
+      t[n] = HUD.encName(name) .. '=' .. math.floor(g * 100 + 0.5)
+    end
+  end
+  saveSnd('gains', table.concat(t, ';'))
+end
+
+-- is this car's music silenced for us? (mute all / mute this car / solo on somebody else)
+function HUD.isMuted(idx)
+  return (globalMute or mutedCars[idx] or (HUD.solo ~= nil and HUD.solo ~= idx)) and true or false
+end
+
+-- HUD.solo = car index we listen to exclusively (nil = off). Not saved: it is a "right now" thing.
+function HUD.toggleSolo(idx)
+  if HUD.solo == idx then
+    HUD.solo = nil
+    notify('Solo off: you hear everyone again.')
+  else
+    HUD.solo = idx
+    mutedCars[idx] = nil -- asking to hear somebody wins over an old mute
+    globalMute = false
+    notify(string.format('Solo: you only hear %s (from anywhere).', driverName(idx)))
+  end
+  HUD.slotT = 0
+end
+
+-- ───────────────────────────── v0.11: crowded places ─────────────────────────────
+-- Only the closest HUD.maxSongs songs get a "slot" (slotOn); the others are closed and show as "over limit".
+-- Priority: the car the camera sits in, then your own car, then by distance. A song that already has a slot gets
+-- CFG.slotKeep metres of head start, so two cars side by side do not trade places every moment.
+function HUD.assignSlots(listener)
+  local list, n = HUD.slotList, 0
+  for i = #list, 1, -1 do list[i] = nil end
+  for idx, s in pairs(streams) do
+    local was, ws = s.slotOn, s.wantSince
+    s.slotOn, s.rank, s.limited, s.wantSince = false, nil, false, nil
+    local c = ac.getCar(idx)
+    -- (v0.13) a link that failed waits for its retry WITHOUT holding a slot
+    if c and c.isConnected ~= false and not s.dead and not HUD.isMuted(idx)
+       and not (s.status == 'failed' and now < (s.retryAt or 0)) then
+      local d = c.position:distance(listener)
+      if d <= preloadDist() or HUD.solo == idx then
+        if s.player and not s.loaded and not s.owner and now - (s.createdAt or now) > CFG.slotGrace then
+          -- (v0.13) slow to start: keeps loading in the background but does not block a closer song that works
+          s.slotOn, s.rank = true, 99
+        else
+          local key = d - (was and CFG.slotKeep or 0)
+          local pri = false
+          if SND.camCar == idx then key, pri = key - 2000, true elseif idx == 0 then key, pri = key - 1000, true end
+          if (s.fails or 0) > 0 and not s.loaded then key = key + 5000 end -- failed before: only if a slot is free
+          n = n + 1
+          list[n] = { idx = idx, key = key, was = was, pri = pri, ws = ws }
+        end
+      end
+    end
+  end
+  if n > 1 then table.sort(list, HUD.cmp) end
+  local N = HUD.maxSongs
+  if n > N then
+    -- (v0.13) dwell: a car that would take the slot of a song that is playing must stay "in" for CFG.slotDwell
+    local holdersBelow = false
+    for j = N + 1, n do if list[j].was then holdersBelow = true break end end
+    local changed = false
+    for i = 1, N do
+      local e = list[i]
+      if not e.was and not e.pri and holdersBelow then
+        local s = streams[e.idx]
+        s.wantSince = e.ws or now
+        if now - s.wantSince < CFG.slotDwell then e.key = e.key + 1e6 changed = true end
+      end
+    end
+    if changed then table.sort(list, HUD.cmp) end
+  end
+  for i = 1, n do
+    local s = streams[list[i].idx]
+    s.rank = i
+    if i <= N then s.slotOn = true else s.limited = true end
+  end
 end
 
 -- ───────────────────────────── per-frame player update ─────────────────────────────
@@ -545,13 +1023,11 @@ local function updatePlayer(s, d, c)
     local ct = call(p, 'currentTime')
     if (dur and dur > 0) or (ct and ct > 0) then
       s.loaded, s.everLoaded, s.loadedAt, s.status = true, true, now, 'playing'
+      if s.owner then HUD.dead[s.url] = nil end -- v0.15: it works
     elseif now - s.createdAt > CFG.loadTimeout then
       destroyPlayer(s)
       registerFail(s)
-      if s.owner then
-        notify('Could not load that link. Is it a direct audio link (mp3 / aac / radio stream)?')
-        stopOwn(true) -- v0.2: tell the others to stop trying too
-      end
+      if s.owner then HUD.ownFailed(s, 'nothing played for ' .. CFG.loadTimeout .. ' s') end -- v0.15: next song
       return
     end
   end
@@ -587,10 +1063,17 @@ local function updatePlayer(s, d, c)
           and (now >= (s.seekHoldUntil or 0) or math.abs(ct - streamPosition(s)) < 3) then
         s.base, s.t0, s.seekHoldUntil = ct, now, nil
       end
-      if call(p, 'ended') == true or (s.dur and s.base >= s.dur - 0.4) then -- FIX: also use ended()
-        stopOwn(true)
-        notify('Song finished.')
-        return
+      if s.loopVerify and now >= s.loopVerify then
+        HUD.verifyLoop(s)
+        if not s.player then return end
+      end
+      if (call(p, 'ended') == true or (s.dur and s.base >= s.dur - (HUD.repeatOn and 0.4 or 0.15))) and now >= (s.loopHold or 0) then -- FIX: also use ended()
+        if HUD.repeatOn then
+          HUD.loopOwn(s) -- v0.10: repeat: start over
+        else
+          HUD.finishOwn(s)
+          return
+        end
       end
     end
   end
@@ -611,12 +1094,17 @@ local function updatePlayer(s, d, c)
   end
 
   -- 4) volume = distance x your volume x your gain for this car x cockpit / outside level (smoothed)
-  local env = envTarget(s.idx)
+  local env = HUD.solo == s.idx and 1 or envTarget(s.idx) -- v0.12: solo: no cockpit / outside mix
   local dtv = math.min(0.1, now - (s.envT or now))
   s.envT = now
   s.env = s.env and (s.env + (env - s.env) * math.min(1, dtv * CFG.envSmooth)) or env
+  -- v0.11: the closest song is at full level, the next ones quieter, songs without a slot fade out (then the stream is closed)
+  local tg = s.slotOn and ((s.rank or 1) <= 1 and 1 or CFG.rankDuck) or 0
+  local sg = s.slotGain or 0
+  if sg < tg then sg = math.min(tg, sg + dtv * CFG.slotFade) elseif sg > tg then sg = math.max(tg, sg - dtv * CFG.slotFade) end
+  s.slotGain = sg
   local three = s.want3D and s.spatialOK
-  local vol = (three and edgeGain(d) or distanceVolume(d)) * masterVolume * (carGain[s.idx] or 1) * s.env
+  local vol = (three and edgeGain(d) or distanceVolume(d)) * masterVolume * (carGain[s.idx] or 1) * s.env * sg
   if s.want3D and not s.spatialOK then vol = 0 end
   if math.abs(vol - (s.vol or -1)) > 0.01 then
     s.vol = vol
@@ -625,14 +1113,33 @@ local function updatePlayer(s, d, c)
 end
 
 -- ───────────────────────────── incoming network messages ─────────────────────────────
+-- another car's song starts (or changes). v0.13: only a car that was NOT playing before gets the "is playing music" message
+-- (before, skipping songs gave a message every time).
+function HUD.startRemote(idx, url, offset)
+  local had = streams[idx] ~= nil
+  dropStream(idx)
+  streams[idx] = { url = url, base = offset, t0 = now, idx = idx }
+  HUD.slotT = 0 -- v0.11: rank the songs again right away
+  local c = ac.getCar(idx)
+  if not had and notifyNearby and c and c.position:distance(listenerPosition()) < preloadDist() then
+    notify(string.format('%s (ID %d) is playing music. Silence it for you with /mute %d or in the music menu.', driverName(idx), idx, idx))
+  end
+end
+
 local function onMusicEvent(sender, msg)
   if not sender then return end -- FIX: sender is nil if the message doesn't come from a known car
   local idx = sender.index
   if idx == 0 then return end -- ignore echoes of ourselves
 
   local cmd, offset, url = msg.cmd, msg.offset, msg.url -- copy out of the shared proxy
+  url = HUD.expandUrl(url) -- v0.14: compact long link -> normal link
 
   if cmd == 2 then
+    HUD.deferred[idx] = nil
+    if HUD.solo == idx then
+      HUD.solo = nil
+      notify(driverName(idx) .. ' stopped the music. Solo is off, you hear everyone again.')
+    end
     dropStream(idx)
     return
   end
@@ -642,10 +1149,20 @@ local function onMusicEvent(sender, msg)
   -- is no longer dropped (listeners used to keep the old song until the next heartbeat, 12 s later)
   local cur = streams[idx]
   local isNew = not (cur and cur.url == url)
-  local guard = isNew and lastNew or lastEvent
-  if now - (guard[idx] or -10) < (isNew and 0.9 or (cmd == 3 and 0.15 or 0.8)) then return end
-  guard[idx] = now
+  if isNew then
+    if now - (lastNew[idx] or -10) < CFG.songCooldown then
+      -- v0.13: this car changed song a moment ago. Remember only the LATEST song, it is opened when the cooldown is over
+      -- (script.update), so skipping through songs does not open a new stream every time.
+      lastEvent[idx] = now
+      if validUrl(url) and offset >= 0 and offset < 86400 then HUD.deferred[idx] = { url = url, offset = offset, t = now } end
+      return
+    end
+    lastNew[idx] = now
+  elseif now - (lastEvent[idx] or -10) < (cmd == 3 and 0.15 or 0.8) then
+    return
+  end
   lastEvent[idx] = now
+  HUD.deferred[idx] = nil
 
   if not validUrl(url) then
     log('rejected url from car', idx)
@@ -660,16 +1177,11 @@ local function onMusicEvent(sender, msg)
     if s.player and s.loaded and s.seeked and s.seekable then -- v0.2: never "fix drift" on live streams
       local ct = call(s.player, 'currentTime')
       if ct and (cmd == 3 or math.abs(ct - offset) > CFG.driftTolerance) then
-        call(s.player, 'setCurrentTime', offset)
+        HUD.seekPlayer(s.player, offset)
       end
     end
   else
-    dropStream(idx)
-    streams[idx] = { url = url, base = offset, t0 = now, idx = idx }
-    local c = ac.getCar(idx)
-    if notifyNearby and c and c.position:distance(listenerPosition()) < preloadDist() then
-      notify(string.format('%s (ID %d) is playing music. Silence it for you with /mute %d or in the music menu.', driverName(idx), idx, idx))
-    end
+    HUD.startRemote(idx, url, offset)
   end
 end
 
@@ -926,15 +1438,17 @@ end
 
 -- ── status helpers
 local function statusText(s)
-  if globalMute or mutedCars[s.idx] then return 'muted' end
+  if HUD.isMuted(s.idx) then return 'muted' end
   if s.status == 'failed' then return s.dead and 'failed (gave up)' or 'failed, retrying' end
   if s.status == 'loading' then return 'loading...' end
-  if s.player then return 'playing' end
+  if s.player then return HUD.solo == s.idx and 'solo' or 'playing' end
+  if s.limited then return 'over limit' end -- v0.11: closer songs have the slots
   return 'out of range' -- no player: too far away, the clock keeps running
 end
 
 local function statusTone(s)
-  if globalMute or mutedCars[s.idx] then return T_OFF end
+  if HUD.isMuted(s.idx) then return T_OFF end
+  if HUD.solo == s.idx and s.player then return T_ACC end
   if s.status == 'failed' then return T_BAD end
   if s.status == 'loading' then return T_WARN end
   if s.player then return T_OK end
@@ -943,6 +1457,7 @@ end
 
 local function pillState()
   if globalMute then return 'MUTED', T_BAD end
+  if HUD.solo then return 'SOLO', T_ACC end
   local own = streams[0]
   if own then
     if own.status == 'failed' then return 'FAILED', T_BAD end
@@ -1059,7 +1574,7 @@ local function drawHeader(W)
 end
 
 -- ── tab bar
-local TABS = { { 'music', 'Music' }, { 'mute', 'Mute' }, { 'settings', 'Settings' } }
+local TABS = { { 'music', 'Music' }, { 'songs', 'Songs' }, { 'mute', 'Mute' }, { 'settings', 'Settings' } }
 
 local function drawTabs(W, count, y)
   local x = PAD
@@ -1080,6 +1595,215 @@ local function drawTabs(W, count, y)
   ui.drawRectFilled(vec2(0, y + 26), vec2(W, y + 27), COL.line)
 end
 
+-- ── v0.10: player HUD (the card in the Music tab). Everything is drawn with the same primitives as the rest of the panel.
+HUD.off = rgbm(1, 1, 1, 0.22) -- colour of a button that has nothing to do right now
+
+-- heart outline, right half, normalised (x = -1..1, y down). The left half is the mirror image.
+HUD.heart = {}
+for i = 0, 16 do
+  local t = math.pi * i / 16
+  local x = 16 * math.sin(t) ^ 3
+  local y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+  HUD.heart[#HUD.heart + 1] = { x / 16, -(y + 2.5) / 16 }
+end
+
+function HUD.heartIcon(cx, cy, r, filled, col)
+  local pts = HUD.heart
+  local n = #pts
+  if filled then -- two convex halves
+    for i = 1, n do ui.pathLineTo(vec2(cx + pts[i][1] * r, cy + pts[i][2] * r)) end
+    ui.pathFillConvex(col)
+    for i = 1, n do ui.pathLineTo(vec2(cx - pts[i][1] * r, cy + pts[i][2] * r)) end
+    ui.pathFillConvex(col)
+  else
+    for i = 1, n - 1 do
+      local a, b = pts[i], pts[i + 1]
+      ui.drawLine(vec2(cx + a[1] * r, cy + a[2] * r), vec2(cx + b[1] * r, cy + b[2] * r), col, 1.6)
+      ui.drawLine(vec2(cx - a[1] * r, cy + a[2] * r), vec2(cx - b[1] * r, cy + b[2] * r), col, 1.6)
+    end
+  end
+end
+
+-- play / pause / prev / next / repeat symbols, centred on cx, cy. s = half size.
+function HUD.icon(kind, cx, cy, s, col)
+  if kind == 'play' then
+    ui.pathLineTo(vec2(cx - s * 0.38, cy - s * 0.55))
+    ui.pathLineTo(vec2(cx - s * 0.38, cy + s * 0.55))
+    ui.pathLineTo(vec2(cx + s * 0.58, cy))
+    ui.pathFillConvex(col)
+  elseif kind == 'pause' then
+    ui.drawRectFilled(vec2(cx - s * 0.46, cy - s * 0.55), vec2(cx - s * 0.12, cy + s * 0.55), col, 1.5)
+    ui.drawRectFilled(vec2(cx + s * 0.12, cy - s * 0.55), vec2(cx + s * 0.46, cy + s * 0.55), col, 1.5)
+  elseif kind == 'prev' then
+    ui.drawRectFilled(vec2(cx - s * 0.58, cy - s * 0.5), vec2(cx - s * 0.38, cy + s * 0.5), col, 1)
+    ui.pathLineTo(vec2(cx + s * 0.58, cy - s * 0.5))
+    ui.pathLineTo(vec2(cx + s * 0.58, cy + s * 0.5))
+    ui.pathLineTo(vec2(cx - s * 0.26, cy))
+    ui.pathFillConvex(col)
+  elseif kind == 'next' then
+    ui.drawRectFilled(vec2(cx + s * 0.38, cy - s * 0.5), vec2(cx + s * 0.58, cy + s * 0.5), col, 1)
+    ui.pathLineTo(vec2(cx - s * 0.58, cy - s * 0.5))
+    ui.pathLineTo(vec2(cx - s * 0.58, cy + s * 0.5))
+    ui.pathLineTo(vec2(cx + s * 0.26, cy))
+    ui.pathFillConvex(col)
+  else -- repeat: a rounded loop with an arrow head on the top (pointing right) and on the bottom (pointing left)
+    local w, h = s, s * 0.62
+    ui.drawRect(vec2(cx - w, cy - h), vec2(cx + w, cy + h), col, h * 0.8, ui.CornerFlags.All, 1.6)
+    ui.pathLineTo(vec2(cx + 1, cy - h - 3.5)); ui.pathLineTo(vec2(cx + 1, cy - h + 3.5)); ui.pathLineTo(vec2(cx + 6, cy - h))
+    ui.pathFillConvex(col)
+    ui.pathLineTo(vec2(cx - 1, cy + h - 3.5)); ui.pathLineTo(vec2(cx - 1, cy + h + 3.5)); ui.pathLineTo(vec2(cx - 6, cy + h))
+    ui.pathFillConvex(col)
+  end
+end
+
+-- invisible button centred on cx, cy. returns: clicked, hovered
+function HUD.hit(id, cx, cy, w, h)
+  ui.setCursor(vec2(cx - w / 2, cy - h / 2))
+  local clicked = ui.invisibleButton(id, vec2(w, h))
+  local hov = ui.itemHovered()
+  if hov then ui.setMouseCursor(ui.MouseCursor.Hand) end
+  return clicked, hov
+end
+
+-- the time bar with a drag point. frac = 0..1. Returns: shown fraction, dragging?, fraction at release (or nil).
+-- enabled == false: just a flat line (live streams, nothing loaded)
+function HUD.seekBar(id, frac, x, y, w, enabled)
+  ui.setCursor(vec2(x, y))
+  ui.invisibleButton(id, vec2(w, 22))
+  local hov, act = ui.itemHovered(), ui.itemActive()
+  local released
+  if enabled then
+    if hov or act then ui.setMouseCursor(ui.MouseCursor.Hand) end
+    if act then
+      dragVal[id] = math.max(0, math.min(1, (ui.mouseLocalPos().x - x) / w))
+    elseif dragVal[id] then
+      released, dragVal[id] = dragVal[id], nil
+    end
+  else
+    dragVal[id] = nil
+  end
+  local dragging = dragVal[id] ~= nil
+  local f = dragVal[id] or released or frac or 0
+  local cy = y + 11
+  ui.drawRectFilled(vec2(x, cy - 2), vec2(x + w, cy + 2), COL.line, 2)
+  if f > 0 then ui.drawRectFilled(vec2(x, cy - 2), vec2(x + w * f, cy + 2), ACC, 2) end
+  if enabled then ui.drawCircleFilled(vec2(x + w * f, cy), (act or hov) and 7 or 5.5, COL.white, 16) end
+  return f, dragging, released
+end
+
+function HUD.draw(own)
+  local p = ui.getCursor()
+  local W = CW
+  local x0, x1 = p.x + 16, p.x + W - 16
+  local stacked = W < 360 -- narrow panel: title on top, buttons below it
+  local top = p.y + 16
+  local cy, cx0, tw, barY
+  if stacked then
+    tw, cy, cx0, barY = x1 - x0, top + 75, p.x + (W - 182) / 2, top + 106
+  else
+    cx0 = x1 - 182
+    tw, cy, barY = cx0 - 12 - x0, top + 22, top + 54
+  end
+  local h = barY - p.y + 48
+  local box2 = vec2(p.x + W, p.y + h)
+  ui.drawRectFilled(p, box2, COL.card, 14)
+  ui.drawRect(p, box2, COL.edge, 14, ui.CornerFlags.All, 1)
+
+  -- what is shown: the song we play, or the one we paused / that just ended
+  local url = own and own.url or resumeUrl
+  local title, titleCol, sub, subCol = 'No song playing', COL.dim, 'Paste a link below, then press play', COL.dim
+  if url then
+    if url ~= HUD.nameUrl then
+      HUD.nameUrl, HUD.name, HUD.host = url, trackName(url), url:match('^https?://([^/%?#:]+)') or ''
+    end
+    title, titleCol, sub = HUD.name, COL.text, HUD.host
+    if own then
+      if HUD.solo and HUD.solo ~= 0 and not globalMute then sub, subCol = 'Solo: you only hear ' .. driverName(HUD.solo), T_WARN.fg
+      elseif HUD.isMuted(0) then sub, subCol = 'Muted (only for you)', T_WARN.fg
+      elseif own.status == 'failed' then sub, subCol = 'Could not load this link', T_BAD.fg
+      elseif own.player and not own.loaded then sub, subCol = 'Loading...', T_WARN.fg end -- v0.14: only while a player really is loading
+    else
+      sub, subCol = 'Paused  -  ' .. sub, T_WARN.fg
+    end
+  end
+  ui.pushFont(ui.Font.Title)
+  ui.drawTextClipped(title, vec2(x0, top - 2), vec2(x0 + tw, top + 26), titleCol, ALIGN_L, true)
+  ui.popFont()
+  ui.pushFont(ui.Font.Small)
+  ui.drawTextClipped(sub, vec2(x0, top + 26), vec2(x0 + tw, top + 44), subCol, ALIGN_L, true)
+  ui.popFont()
+
+  -- progress
+  local pos, dur, live = 0, nil, false
+  if own then
+    pos = streamPosition(own)
+    if own.dur and own.seekable then dur = own.dur end
+    live = own.loaded and own.seekable == false
+  elseif resumeUrl then
+    pos, dur = resumePos or 0, resumeDur
+  end
+  if dur then pos = math.max(0, math.min(pos, dur)) end
+  local f, dragging, rel = HUD.seekBar('##cm_seek', dur and pos / dur or 0, x0, barY, x1 - x0, dur ~= nil)
+  if rel and dur then
+    if own then seekOwn(rel * dur) else resumePos = rel * dur end
+  end
+  ui.pushFont(ui.Font.Small)
+  ui.drawTextClipped(fmtTime(dragging and dur and f * dur or pos), vec2(x0, barY + 22), vec2(x0 + 70, barY + 40), COL.dim, ALIGN_L, false)
+  ui.drawTextClipped(dur and fmtTime(dur) or (live and 'LIVE' or '0:00'), vec2(x1 - 70, barY + 22), vec2(x1, barY + 40), COL.dim, ALIGN_R, false)
+  ui.popFont()
+
+  -- buttons: heart | previous | play-pause | next | repeat
+  local c1, c2, c3, c4, c5 = cx0 + 15, cx0 + 49, cx0 + 91, cx0 + 133, cx0 + 167
+  local liked = url and HUD.favIndex(url)
+
+  local clk, hov = HUD.hit('##cm_heart', c1, cy, 30, 30)
+  if hov then ui.drawCircleFilled(vec2(c1, cy), 15, COL.btnHover, 20) end
+  HUD.heartIcon(c1, cy, 8.5, liked ~= nil and liked ~= false, liked and ACC or (not url and HUD.off) or (hov and COL.text or COL.dim))
+  if clk then HUD.toggleFav() end
+
+  clk, hov = HUD.hit('##cm_prev', c2, cy, 30, 30)
+  if hov then ui.drawCircleFilled(vec2(c2, cy), 15, COL.btnHover, 20) end
+  HUD.icon('prev', c2, cy, 7.5, url and (hov and COL.white or COL.text) or HUD.off)
+  if clk then HUD.prevSong() end
+
+  clk, hov = HUD.hit('##cm_pp', c3, cy, 46, 46)
+  local act = ui.itemActive()
+  ui.drawCircleFilled(vec2(c3, cy), 22, act and ACC_DOWN or hov and ACC_HOVER or ACC, 32)
+  HUD.icon((own and not HUD.boxNew()) and 'pause' or 'play', c3, cy, 10, ONACC)
+  if clk then HUD.playPause() end
+
+  clk, hov = HUD.hit('##cm_next', c4, cy, 30, 30)
+  local hasFavs = #HUD.favs > 0
+  if hov then ui.drawCircleFilled(vec2(c4, cy), 15, COL.btnHover, 20) end
+  HUD.icon('next', c4, cy, 7.5, hasFavs and (hov and COL.white or COL.text) or HUD.off)
+  if clk then HUD.nextSong() end
+
+  clk, hov = HUD.hit('##cm_rep', c5, cy, 30, 30)
+  if HUD.repeatOn then ui.drawCircleFilled(vec2(c5, cy), 15, T_ACC.soft, 20)
+  elseif hov then ui.drawCircleFilled(vec2(c5, cy), 15, COL.btnHover, 20) end
+  HUD.icon('repeat', c5, cy, 8, HUD.repeatOn and ACC or (hov and COL.text or COL.dim))
+  if clk then HUD.toggleRepeat() end
+
+  ui.setCursor(vec2(p.x, p.y + h))
+  ui.dummy(vec2(CW, 8))
+end
+
+-- v0.12: the little tick box (solo) on a player's name. Returns true when clicked.
+function HUD.tick(id, x, y, on)
+  ui.setCursor(vec2(x, y))
+  local clicked = ui.invisibleButton(id, vec2(20, 20))
+  local hov = ui.itemHovered()
+  if hov then ui.setMouseCursor(ui.MouseCursor.Hand) end
+  local a, b = vec2(x, y), vec2(x + 20, y + 20)
+  ui.drawRectFilled(a, b, on and ACC or (hov and COL.btnHover or COL.card), 5)
+  ui.drawRect(a, b, on and ACC or COL.edge, 5, ui.CornerFlags.All, 1.5)
+  if on then
+    ui.drawLine(vec2(x + 5, y + 10.5), vec2(x + 8.7, y + 14.2), ONACC, 2.2)
+    ui.drawLine(vec2(x + 8.7, y + 14.2), vec2(x + 15.2, y + 6), ONACC, 2.2)
+  end
+  return clicked
+end
+
 -- ── Music tab
 local function drawMusicTab(own, count)
   if LAY.hints then
@@ -1087,41 +1811,11 @@ local function drawMusicTab(own, count)
     gap(4)
   end
 
-  if LAY.tiles then
-    local label, t = pillState()
-    cardBegin('live', 'LIVE', label, t)
-    local y, w3 = ui.getCursorY(), (IW - 16) / 3
-    local nearby = 0
-    for idx in pairs(streams) do if idx ~= 0 then nearby = nearby + 1 end end
-    tile(IX, y, w3, 62, string.format('%d%%', math.floor(masterVolume * 100 + 0.5)), 'VOLUME', T_ACC, masterVolume)
-    tile(IX + w3 + 8, y, w3, 62, hearDist .. ' m', 'RANGE', T_INFO, (hearDist - CFG.minHear) / (CFG.maxHear - CFG.minHear))
-    tile(IX + (w3 + 8) * 2, y, w3, 62, tostring(nearby), nearby == 1 and 'CAR PLAYING' or 'CARS PLAYING', T_WARN, math.min(1, nearby / 5))
-    ui.setCursorX(IX)
-    ui.dummy(vec2(IW, 62))
-    cardEnd()
-  end
-
-  if own then
-    cardBegin('now', 'NOW PLAYING', 'YOU', T_ACC)
-    own.name = own.name or trackName(own.url)
-    textRow(own.name, COL.text, nil, 20)
-    local pos = streamPosition(own)
-    if own.dur and own.seekable then
-      textRow2(statusText(own), fmtTime(own.dur), statusTone(own).fg, COL.dim, ui.Font.Small, 16)
-      gap(2)
-      local dur = own.dur
-      local _, _, rel = slider('##cm_seek', math.min(pos, dur), 0, dur,
-        function(v) return fmtTime(v) .. '  /  ' .. fmtTime(dur) end, IX, IW, T_ACC)
-      if rel then seekOwn(rel) end
-    else
-      textRow2(statusText(own), own.loaded and ('live  ' .. fmtTime(pos)) or '', statusTone(own).fg, COL.dim, ui.Font.Small, 16)
-    end
-    cardEnd()
-  elseif resumeUrl then
-    cardBegin('now', 'NOW PLAYING', 'PAUSED', T_WARN)
-    textRow(trackName(resumeUrl), COL.text, nil, 20)
-    textRow('Stopped at ' .. fmtTime(resumePos) .. ' - press Play to resume', T_WARN.fg, ui.Font.Small, 16)
-    cardEnd()
+  -- v0.10: the player HUD (replaces the LIVE tiles and the NOW PLAYING card)
+  HUD.draw(own)
+  if LAY.hints then
+    textRow('Heart saves to your Songs tab. Next / Prev use that list.', COL.dim, ui.Font.Small, 16)
+    gap(4)
   end
 
   -- ── link box (v0.5: taller, rounder, clear button, accent ring while typing, live link check)
@@ -1168,20 +1862,7 @@ local function drawMusicTab(own, count)
   if clr and has then uiText = '' end
 
   gap(6)
-  local bw = (IW - 8) / 2
-  local play = button('##cm_play', resumeUrl and not own and 'Resume' or 'Play', IX, bw, 36, 'accent')
-  ui.sameLine(0, 0)
-  local stop = button('##cm_stop', 'Stop', IX + bw + 8, bw, 36)
-  if play or enter == true then
-    local u = (uiText or ''):match('^%s*(.-)%s*$')
-    if validUrl(u) then
-      if store then pcall(function() store.lastUrl = u end) end
-      playLink(u)
-    else
-      notify('Link rejected: ' .. urlProblem(u))
-    end
-  end
-  if stop then pauseOwn() end
+  if enter == true then HUD.playBox() end -- Enter plays the link (the round play button in the HUD does too)
   gap(2)
   -- live check of what is in the box (only once you stopped typing); otherwise the grey hint
   local trimmed = (uiText or ''):match('^%s*(.-)%s*$')
@@ -1189,7 +1870,7 @@ local function drawMusicTab(own, count)
   if prob then
     textRow(prob, T_BAD.fg, ui.Font.Small, 16)
   elseif LAY.hints then
-    textRow('Direct mp3 / aac links or radio streams. YouTube and Spotify links do not work.', COL.dim, ui.Font.Small, 16)
+    textRow('Press Enter or play. Direct mp3 / aac / radio links only.', COL.dim, ui.Font.Small, 16)
   end
   cardEnd()
 
@@ -1216,14 +1897,21 @@ local function drawMuteTab(count)
     gap(4)
   end
 
-  cardBegin('master', 'MASTER', globalMute and 'MUTED' or 'ON', globalMute and T_BAD or T_OK)
+  cardBegin('master', 'MASTER', globalMute and 'MUTED' or (HUD.solo and 'SOLO' or 'ON'), globalMute and T_BAD or (HUD.solo and T_ACC or T_OK))
   if toggle('##cm_muteall', 'Mute all car music', globalMute, IX, IW) then globalMute = not globalMute end
+  if HUD.solo and not globalMute then
+    textRow('Hearing only ' .. driverName(HUD.solo) .. '. Untick the name to hear all.', T_ACC.fg, ui.Font.Small, 16)
+  end
   cardEnd()
 
   cardBegin('cars', 'CARS PLAYING', count == 1 and '1 car' or (count .. ' cars'), count > 0 and T_ACC or T_OFF)
   if count == 0 then
     textRow('Nobody is playing music right now.', COL.dim, nil, 20)
   else
+    if LAY.hints then
+      textRow('Tick a name to hear only that player, from anywhere.', COL.dim, ui.Font.Small, 16)
+      gap(2)
+    end
     local ids = {}
     for idx in pairs(streams) do ids[#ids + 1] = idx end
     table.sort(ids)
@@ -1239,8 +1927,9 @@ local function drawMuteTab(count)
       local st, stt = statusText(s), statusTone(s)
       local pw = pillWidth(st)
       drawPill(p2.x - 10 - pw, p.y + 8, st, stt, pw)
-      ui.drawTextClipped(string.format('%s%s', driverName(idx), idx == 0 and '  (you)' or ''), vec2(p.x + 10, p.y + 7),
+      ui.drawTextClipped(string.format('%s%s', driverName(idx), idx == 0 and '  (you)' or ''), vec2(p.x + 36, p.y + 7),
         vec2(p2.x - pw - 18, p.y + 29), COL.text, ALIGN_L, true)
+      if HUD.tick('##solo' .. idx, p.x + 10, p.y + 8, HUD.solo == idx) then HUD.toggleSolo(idx) end -- v0.12: solo tick
       s.name = s.name or trackName(s.url)
       ui.pushFont(ui.Font.Small)
       local dist = c and string.format('ID %d  -  %d m', idx, math.floor(c.position:distance(listener))) or ('ID ' .. idx)
@@ -1251,15 +1940,253 @@ local function drawMuteTab(count)
 
       ui.setCursor(vec2(p.x + 10, p.y + 54))
       local muted = mutedCars[idx] and true or false
-      if toggle('##mute' .. idx, 'Mute', muted, p.x + 10, 84) then mutedCars[idx] = (not muted) or nil end
+      if toggle('##mute' .. idx, 'Mute', muted, p.x + 10, 84) then HUD.setMute(idx, not muted) end
       ui.sameLine(0, 0)
-      local g = slider('##gain' .. idx, (carGain[idx] or 1) * 100, 0, 100,
+      local g, _, grel = slider('##gain' .. idx, carGain[idx] * 100, 0, 100,
         function(x) return string.format('%d%%', math.floor(x + 0.5)) end, p.x + 102, IW - 112, T_ACC)
-      if math.abs(g - (carGain[idx] or 1) * 100) > 0.01 then carGain[idx] = g / 100 end
+      if math.abs(g - carGain[idx] * 100) > 0.01 then HUD.setGain(idx, g / 100) end
+      if grel then HUD.saveGains() end -- v0.12: saved once, when the mouse is released
 
       ui.setCursor(vec2(IX, p2.y + 6))
       ui.dummy(vec2(IW, 0))
     end
+  end
+  cardEnd()
+end
+
+-- ── Songs tab (v0.15)
+-- title + host of a link, cached (the text is built once, not every frame)
+function HUD.titleOf(url)
+  local t = HUD.titles[url]
+  if not t then
+    HUD.titleN = (HUD.titleN or 0) + 1
+    if HUD.titleN > 200 then HUD.titles, HUD.titleN = {}, 1 end -- keep the cache small
+    t = { trackName(url), url:match('^https?://([^/%?#:]+)') or '' }
+    HUD.titles[url] = t
+  end
+  return t[1], t[2]
+end
+
+function HUD.favChars()
+  local n = 0
+  for i = 1, #HUD.favs do n = n + #HUD.favs[i] + 1 end
+  return n
+end
+
+function HUD.addSong(text)
+  local u = (text or ''):match('^%s*(.-)%s*$')
+  local prob = urlProblem(u)
+  if prob then notify('Link rejected: ' .. prob) return false end
+  if HUD.favIndex(u) then notify('That song is already in your list.') return false end
+  if #HUD.favs >= HUD.max or HUD.favChars() + #u + 1 > HUD.maxChars then
+    notify('Your list is full (' .. HUD.max .. ' songs). Delete one first.')
+    return false
+  end
+  HUD.favs[#HUD.favs + 1] = u
+  HUD.dead[u] = nil
+  HUD.editIdx = nil
+  HUD.saveFavs()
+  notify('Added: ' .. HUD.titleOf(u))
+  return true
+end
+
+function HUD.deleteSong(i)
+  local u = HUD.favs[i]
+  if not u then return end
+  table.remove(HUD.favs, i)
+  HUD.editIdx = nil
+  HUD.saveFavs()
+  notify('Removed: ' .. HUD.titleOf(u))
+end
+
+function HUD.startEdit(i)
+  HUD.editIdx, HUD.editText, HUD.editFocus = i, HUD.favs[i] or '', true
+end
+
+function HUD.saveEdit()
+  local i = HUD.editIdx
+  local old = i and HUD.favs[i]
+  if not old then HUD.editIdx = nil return end
+  local u = (HUD.editText or ''):match('^%s*(.-)%s*$')
+  if u == old then HUD.editIdx = nil return end
+  local prob = urlProblem(u)
+  if prob then notify('Link rejected: ' .. prob) return end
+  local dup = HUD.favIndex(u)
+  if dup and dup ~= i then notify('That link is already in your list.') return end
+  if HUD.favChars() - #old + #u > HUD.maxChars then notify('Your list is too long to save this link.') return end
+  HUD.favs[i] = u
+  HUD.dead[old], HUD.dead[u] = nil, nil
+  HUD.editIdx = nil
+  HUD.saveFavs()
+  notify('Link updated.')
+end
+
+-- play from the list: the song that is paused / playing right now continues, any other starts from the beginning
+function HUD.selectSong(i)
+  local u = HUD.favs[i]
+  if not u then return end
+  if streams[0] and streams[0].url == u then HUD.restart()
+  elseif not streams[0] and resumeUrl == u then playLink(u)
+  else HUD.playFav(i) end
+end
+
+-- text box in the style of the link box. Returns: text, enter pressed, typing, box height
+function HUD.urlInput(id, text, x, y, w, padY, focus)
+  ui.setCursor(vec2(x, y))
+  ui.pushStyleColor(ui.StyleColor.FrameBg, COL.inner)
+  ui.pushStyleColor(ui.StyleColor.FrameBgHovered, COL.innerHi)
+  ui.pushStyleColor(ui.StyleColor.FrameBgActive, COL.innerHi)
+  ui.pushStyleColor(ui.StyleColor.Border, COL.edge)
+  ui.pushStyleVar(ui.StyleVar.FrameRounding, 10)
+  ui.pushStyleVar(ui.StyleVar.FrameBorderSize, 1)
+  ui.pushStyleVar(ui.StyleVar.FramePadding, vec2(14, padY or 11))
+  if focus then pcall(ui.setKeyboardFocusHere, 0) end
+  ui.setNextItemWidth(w)
+  local txt, _, enter = ui.inputText(id, text)
+  local typing = ui.itemActive()
+  local ih = 40
+  local okS, r1, r2 = pcall(ui.itemRect)
+  if okS and r1 and r2 and tonumber(r1.y) and tonumber(r2.y) and r2.y - r1.y > 20 then ih = r2.y - r1.y end
+  ui.popStyleVar(3)
+  ui.popStyleColor(4)
+  if typing then ui.drawRect(vec2(x, y), vec2(x + w, y + ih), ACC, 10, ui.CornerFlags.All, 1.5) end
+  return (type(txt) == 'string') and txt or text, enter == true, typing, ih
+end
+
+-- pencil / bin / check / cross symbols, centred on cx, cy
+function HUD.songIcon(kind, cx, cy, col)
+  if kind == 'edit' then
+    ui.drawLine(vec2(cx - 2.6, cy + 2.6), vec2(cx + 4.6, cy - 4.6), col, 3.4)
+    ui.pathLineTo(vec2(cx - 6, cy + 6)); ui.pathLineTo(vec2(cx - 1.8, cy + 4.2)); ui.pathLineTo(vec2(cx - 4.2, cy + 1.8))
+    ui.pathFillConvex(col)
+  elseif kind == 'delete' then
+    ui.drawLine(vec2(cx - 6, cy - 3.5), vec2(cx + 6, cy - 3.5), col, 1.8)
+    ui.drawLine(vec2(cx - 2, cy - 6), vec2(cx + 2, cy - 6), col, 1.8)
+    ui.drawRect(vec2(cx - 4.5, cy - 2.5), vec2(cx + 4.5, cy + 6.5), col, 1.5, ui.CornerFlags.All, 1.6)
+    ui.drawLine(vec2(cx - 1.5, cy), vec2(cx - 1.5, cy + 4), col, 1.3)
+    ui.drawLine(vec2(cx + 1.5, cy), vec2(cx + 1.5, cy + 4), col, 1.3)
+  elseif kind == 'ok' then
+    ui.drawLine(vec2(cx - 5.5, cy + 0.5), vec2(cx - 1.8, cy + 4.2), col, 2.2)
+    ui.drawLine(vec2(cx - 1.8, cy + 4.2), vec2(cx + 5.5, cy - 4.5), col, 2.2)
+  else -- cancel
+    ui.drawLine(vec2(cx - 4.5, cy - 4.5), vec2(cx + 4.5, cy + 4.5), col, 1.9)
+    ui.drawLine(vec2(cx - 4.5, cy + 4.5), vec2(cx + 4.5, cy - 4.5), col, 1.9)
+  end
+end
+
+-- one song of the list. Returns what was asked: 'play' | 'edit' | 'delete' | 'ok' | 'cancel' | nil
+function HUD.songRow(i, url, cur)
+  local h = 54
+  local x, y = IX, ui.getCursorY()
+  local p, p2 = vec2(x, y), vec2(x + IW, y + h)
+  local cyc = y + h / 2
+  local c1, c2 = p2.x - 51, p2.x - 17 -- centres of the two 34 px icon zones on the right
+  local action
+  if HUD.editIdx == i then
+    -- edit mode: the link in a text box, check (save) and cross (cancel)
+    ui.drawRectFilled(p, p2, COL.inner, 8)
+    ui.drawRect(p, p2, ACC, 8, ui.CornerFlags.All, 1.5)
+    local txt, enter, _, ih = HUD.urlInput('##cm_songedit', HUD.editText, x + 7, y + (h - 40) / 2, IW - 68 - 14, 9, HUD.editFocus)
+    HUD.editFocus = false
+    HUD.editText = txt
+    local okClk, okHov = HUD.hit('##songok' .. i, c1, cyc, 34, 34)
+    if okHov then ui.drawCircleFilled(vec2(c1, cyc), 13, T_OK.soft, 20) end
+    HUD.songIcon('ok', c1, cyc, okHov and T_OK.fg or COL.text)
+    local xClk, xHov = HUD.hit('##songcancel' .. i, c2, cyc, 34, 34)
+    if xHov then ui.drawCircleFilled(vec2(c2, cyc), 13, COL.btnHover, 20) end
+    HUD.songIcon('cancel', c2, cyc, xHov and COL.text or COL.dim)
+    if okClk or enter then action = 'ok' elseif xClk then action = 'cancel' end
+  else
+    -- normal mode. The click areas do not overlap: song | edit | delete
+    ui.setCursor(p)
+    local playClk = ui.invisibleButton('##song' .. i, vec2(IW - 68, h))
+    local hovA = ui.itemHovered()
+    local edClk, hovE = HUD.hit('##songedit' .. i, c1, cyc, 34, h)
+    local delClk, hovD = HUD.hit('##songdel' .. i, c2, cyc, 34, h)
+    local hov = hovA or hovE or hovD
+    local isCur = url == cur
+    ui.drawRectFilled(p, p2, hov and COL.innerHi or COL.inner, 8)
+    ui.drawRect(p, p2, isCur and ACC or (hov and COL.edgeHi or COL.edge), 8, ui.CornerFlags.All, isCur and 1.5 or 1)
+    if isCur then ui.drawRectFilled(vec2(x + 6, y + 13), vec2(x + 9, y + h - 13), ACC, 1) end
+    local title, host = HUD.titleOf(url)
+    local dead = HUD.isDead(url)
+    ui.drawTextClipped(title, vec2(x + 17, y + 7), vec2(p2.x - 88, y + 30), dead and COL.dim or COL.text, ALIGN_L, true)
+    ui.pushFont(ui.Font.Small)
+    ui.drawTextClipped(host, vec2(x + 17, y + 30), vec2(p2.x - 88, y + 48), COL.dim, ALIGN_L, true)
+    ui.popFont()
+    if hov then
+      -- the two icons only show while the mouse is on the song
+      if hovE then ui.drawCircleFilled(vec2(c1, cyc), 13, T_ACC.soft, 20) end
+      HUD.songIcon('edit', c1, cyc, hovE and ACC or COL.text)
+      if hovD then ui.drawCircleFilled(vec2(c2, cyc), 13, T_BAD.soft, 20) end
+      HUD.songIcon('delete', c2, cyc, hovD and T_BAD.fg or COL.text)
+    else
+      local label, tone
+      if isCur and streams[0] then label, tone = 'playing', T_OK
+      elseif isCur then label, tone = 'paused', T_WARN
+      elseif dead then label, tone = 'failed', T_BAD end
+      if label then
+        local pw = pillWidth(label)
+        drawPill(p2.x - 12 - pw, y + (h - 22) / 2, label, tone, pw)
+      end
+    end
+    if edClk then action = 'edit' elseif delClk then action = 'delete' elseif playClk then action = 'play' end
+  end
+  ui.setCursor(vec2(IX, y + h + 6))
+  ui.dummy(vec2(IW, 1))
+  return action
+end
+
+local function drawSongsTab()
+  if LAY.hints then
+    textRow('Click a song to play it. When a song ends, the next one plays.', COL.dim, ui.Font.Small, 16)
+    textRow('Next / Previous use this list. Hover a song to edit or delete it.', COL.dim, ui.Font.Small, 16)
+    gap(4)
+  end
+
+  -- ── add a song
+  local n = #HUD.favs
+  cardBegin('addsong', 'ADD A SONG', n .. ' / ' .. HUD.max, n >= HUD.max and T_WARN or T_OFF)
+  local p = ui.getCursor()
+  local addW = 64
+  local inW = IW - addW - 6
+  local txt, enter, typing, ih = HUD.urlInput('##cm_addsong', HUD.addText, IX, p.y, inW, 11)
+  HUD.addText = txt
+  if txt == '' and not typing then
+    ui.drawTextClipped('Paste a direct audio link here', vec2(IX + 15, p.y), vec2(IX + inW - 12, p.y + ih), COL.dim, ALIGN_L, true)
+  end
+  ui.setCursor(vec2(IX + IW - addW, p.y))
+  local addClk = button('##cm_addbtn', 'Add', IX + IW - addW, addW, ih, 'accent')
+  if addClk or enter then
+    if HUD.addSong(HUD.addText) then HUD.addText = '' end
+  end
+  ui.setCursor(vec2(IX, p.y + ih + 6))
+  local tr = (HUD.addText or ''):match('^%s*(.-)%s*$')
+  local prob = (tr ~= '' and not typing) and (urlProblem(tr) or (HUD.favIndex(tr) and 'this song is already in your list')) or nil
+  if prob then
+    textRow(prob, T_BAD.fg, ui.Font.Small, 16)
+  elseif LAY.hints then
+    textRow('Only the link is saved. Direct mp3 / aac / radio links only.', COL.dim, ui.Font.Small, 16)
+  end
+  cardEnd()
+
+  -- ── the list
+  cardBegin('songs', 'MY SONGS', n > 0 and (n == 1 and '1 song' or n .. ' songs') or nil, T_ACC)
+  if n == 0 then
+    textRow('No songs yet. Add a link above, or tap the heart', COL.dim, nil, 20)
+    textRow('on the Music tab to save the song you are playing.', COL.dim, nil, 20)
+  else
+    local cur = HUD.current()
+    local act, which
+    for i = 1, n do
+      local a = HUD.songRow(i, HUD.favs[i], cur)
+      if a and not act then act, which = a, i end
+    end
+    if act == 'play' then HUD.selectSong(which)
+    elseif act == 'edit' then HUD.startEdit(which)
+    elseif act == 'delete' then HUD.deleteSong(which)
+    elseif act == 'ok' then HUD.saveEdit()
+    elseif act == 'cancel' then HUD.editIdx = nil end
   end
   cardEnd()
 end
@@ -1282,6 +2209,20 @@ local function drawSettingsTab()
   if rrel then setHearDist(rrel) end -- saved once, when the mouse is released
   gap(2)
   if button('##cm_range_reset', 'Reset (' .. CFG.hearDistance .. ' m)', IX, 130, 26) then setHearDist(CFG.hearDistance) end
+  cardEnd()
+
+  -- v0.11: how many songs are heard at once (pit lane, grid ...)
+  cardBegin('crowd', 'CROWDED PLACES', 'max ' .. HUD.maxSongs, T_INFO)
+  if LAY.hints then
+    textRow('Pit or grid full of music? Only the closest songs play,', COL.dim, ui.Font.Small, 16)
+    textRow('the others stay silent. Your own car comes first.', COL.dim, ui.Font.Small, 16)
+    gap(2)
+  end
+  local mv, _, mrel = slider('##cm_maxsongs', HUD.maxSongs, 1, 5,
+    function(x) local k = math.floor(x + 0.5) return k .. (k == 1 and ' song' or ' songs') .. ' at once' end, IX, IW, T_INFO)
+  local mk = math.floor(mv + 0.5)
+  if mk ~= HUD.maxSongs then HUD.maxSongs, HUD.slotT = mk, 0 end
+  if mrel then saveSnd('maxSongs', math.floor(mrel + 0.5)) end -- saved once, when the mouse is released
   cardEnd()
 
   -- v0.6 / v0.7: 3D sound
@@ -1368,7 +2309,7 @@ local function drawSettingsTab()
       { '/menu', 'open / minimize (Ctrl+Shift+M)' }, { '/play <link>', 'play a link on your car' },
       { '/stop', 'pause (Play resumes)' }, { '/mute [ID or name]', 'mute all, or one car' },
       { '/vol 0-100', 'your music volume' }, { '/range 20-300', 'your hearing distance' },
-      { '/playing', 'list cars playing music' },
+      { '/playing', 'list cars playing music' }, { '/songs 1-5', 'songs heard at once' }, { '/solo ID|name', 'hear only one player' },
     }
     for i = 1, #rows do textRow2(rows[i][1], rows[i][2], T_ACC.fg, COL.dim, ui.Font.Small, 17) end
     cardEnd()
@@ -1398,6 +2339,7 @@ local function drawPanel()
   ui.childWindow('##cm_body', vec2(CW + 8, bodyH), false, bit.bor(ui.WindowFlags.NoBackground, ui.WindowFlags.ThinScrollbar), function()
     IX, IW = 0, CW
     if uiTab == 'mute' then drawMuteTab(count)
+    elseif uiTab == 'songs' then drawSongsTab()
     elseif uiTab == 'settings' then drawSettingsTab()
     else drawMusicTab(own, count) end
   end)
@@ -1504,7 +2446,10 @@ local function drawPill()
 
   if clicked and not pillMoved then setPanelMode(1) end -- a drag is not a click
   if not pillDrag then pillMoved = false end
-  if hide then setPanelMode(0) end
+  if hide then
+    setPanelMode(0)
+    notify('Music panel hidden. Type /menu or press Ctrl+Shift+M to bring it back.')
+  end
   if not pillDrag and pillDirty then
     pillDirty = false
     if store and pillPos then pcall(function() store.pillX, store.pillY = pillPos.x, pillPos.y end) end
@@ -1554,7 +2499,7 @@ function script.drawUI()
 end
 
 -- ───────────────────────────── chat commands ─────────────────────────────
-local COMMANDS = { play = true, stop = true, mute = true, vol = true, playing = true, menu = true, range = true }
+local COMMANDS = { play = true, stop = true, mute = true, vol = true, playing = true, menu = true, range = true, songs = true, solo = true }
 
 local function resolveCar(arg)
   local count = ac.getSim().carsCount
@@ -1605,7 +2550,7 @@ local function handleCommand(text)
     else
       local idx, err = resolveCar(arg)
       if not idx then notify(err) return end
-      mutedCars[idx] = (not mutedCars[idx]) or nil
+      HUD.setMute(idx, not mutedCars[idx])
       notify(string.format('%s (ID %d): %s', driverName(idx), idx, mutedCars[idx] and 'muted' or 'unmuted'))
     end
 
@@ -1617,6 +2562,29 @@ local function handleCommand(text)
     end
     setHearDist(m)
     notify(string.format('Hearing distance: %d m', hearDist))
+
+  elseif cmd == 'solo' then
+    if arg == '' then
+      if HUD.solo then HUD.toggleSolo(HUD.solo) else notify('Usage: /solo <car ID or name> (IDs: /playing). Use /solo again to hear everyone.') end
+    else
+      local idx, err = resolveCar(arg) -- v0.14: names work too
+      if not idx then notify(err) return end
+      if not streams[idx] then
+        notify(string.format('%s (ID %d) is not playing music.', driverName(idx), idx))
+        return
+      end
+      HUD.toggleSolo(idx)
+    end
+
+  elseif cmd == 'songs' then
+    local n = tonumber(arg)
+    if not n then
+      notify(string.format('Songs heard at once: %d. Usage: /songs 1-5', HUD.maxSongs))
+      return
+    end
+    HUD.maxSongs, HUD.slotT = math.max(1, math.min(5, math.floor(n + 0.5))), 0
+    saveSnd('maxSongs', HUD.maxSongs)
+    notify(string.format('You hear up to %d song%s at once (the closest ones).', HUD.maxSongs, HUD.maxSongs == 1 and '' or 's'))
 
   elseif cmd == 'vol' then
     local v = tonumber(arg)
@@ -1648,34 +2616,77 @@ local okChat, errChat = pcall(function() ac.onChatMessage(function(message, send
   return true -- hide our own command text from the chat window
 end) end)
 if not okChat then ac.log('[CarMusic] could not hook the chat (chat commands are off): ' .. tostring(errChat)) end
-ac.log(string.format('[CarMusic] v0.9.1 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
+ac.log(string.format('[CarMusic] v0.15 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
   okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED', SND.spatial and 'on' or 'off'))
 
 -- ───────────────────────────── main loop ─────────────────────────────
 function script.update(dt)
   now = now + dt
+  if HUD.pending and now - lastPlayAt >= 1 then -- a play that had to wait (see startOwn)
+    local pd = HUD.pending
+    HUD.pending = nil
+    startOwn(pd[1], pd[2])
+  end
   updateCamState()
   local listener = listenerPosition()
+
+  for idx, dfr in pairs(HUD.deferred) do -- v0.13: songs that waited for their car's cooldown
+    if now - (lastNew[idx] or -10) >= CFG.songCooldown then
+      HUD.deferred[idx] = nil
+      lastNew[idx] = now
+      HUD.startRemote(idx, dfr.url, dfr.offset + (now - dfr.t)) -- the song kept playing meanwhile
+    end
+  end
+
+  HUD.cleanT = HUD.cleanT - dt -- v0.14: a mute ends when its player is gone or replaced by somebody else
+  if HUD.cleanT <= 0 then
+    HUD.cleanT = 1
+    for idx in pairs(mutedCars) do
+      local c = ac.getCar(idx)
+      local gone = not c or c.isConnected == false
+      local was = HUD.muteNames[idx]
+      if not gone and was and not was:match('^car %d+$') then
+        local nm = driverName(idx)
+        if nm ~= was and not nm:match('^car %d+$') then gone = true end
+      end
+      if gone then mutedCars[idx], HUD.muteNames[idx] = nil, nil end
+    end
+  end
+
+  HUD.slotT = HUD.slotT - dt -- v0.11: who gets a slot (4 times a second is plenty)
+  if HUD.slotT <= 0 then
+    HUD.slotT = 0.25
+    HUD.assignSlots(listener)
+  end
 
   for idx, s in pairs(streams) do
     local c = ac.getCar(idx)
     if not c or c.isConnected == false then
+      if HUD.solo == idx then HUD.solo = nil end -- the soloed player left
+      HUD.deferred[idx] = nil
+      dropStream(idx)
+    elseif not s.owner and now - (lastEvent[idx] or s.t0) > CFG.staleAfter then
+      -- v0.14: nothing heard from this car for a long time (its "stop" message was lost, or it crashed): not playing any more
+      log('no message from car', idx, 'for', CFG.staleAfter, 's: dropping its music')
+      if HUD.solo == idx then HUD.solo = nil end
       dropStream(idx)
     elseif s.owner and s.dur and streamPosition(s) > s.dur + 2 then
       -- v0.2: song ended while our own player was closed (free cam far away / muted)
-      stopOwn(true)
-      notify('Song finished.')
+      if HUD.repeatOn then HUD.loopOwn(s) else HUD.finishOwn(s) end
     else
       local d = c.position:distance(listener)
-      local muted = globalMute or mutedCars[idx]
+      if HUD.solo == idx then d = 0 end -- v0.12: solo: heard from anywhere
+      local muted = HUD.isMuted(idx)
+      if s.player and (s.soloMode or false) ~= (HUD.solo == idx) then destroyPlayer(s) end -- solo on / off: 3D <-> flat stereo
 
-      if s.player and (muted or d > dropDist()) then
-        destroyPlayer(s) -- too far / muted: close the stream
-      elseif not s.player and not s.dead and not muted and d <= preloadDist() and now >= (s.retryAt or 0) then
+      if s.player and (muted or d > dropDist() or (not s.slotOn and (s.slotGain or 0) <= 0.01)) then
+        destroyPlayer(s) -- too far / muted / faded out because other songs are closer: close the stream
+      elseif not s.player and s.slotOn and not s.dead and not muted and d <= preloadDist() and now >= (s.retryAt or 0)
+             and (s.owner or now - HUD.lastCreate >= CFG.createGap) then -- v0.13: one new stream per CFG.createGap
+        HUD.lastCreate = now
         createPlayer(s) -- close enough: start buffering
         if s.dead and s.owner then -- v0.2: our own link can't even be opened
-          notify('Could not open that link.')
-          stopOwn(true)
+          HUD.ownFailed(s, 'could not be opened')
         end
       end
 
@@ -1693,8 +2704,16 @@ function script.update(dt)
   end
 
   -- v0.2: make sure closed streams really get freed (v0.5: max once per 10 s, a full collect can cost a few ms)
+  -- v0.13: not one big collect (a few ms in a single frame): small steps over the next frames, 2 full cycles
+  -- (the first may already have marked the old player as alive)
   if needGC and now - lastGC > 10 then
     needGC, lastGC = false, now
-    pcall(collectgarbage)
+    HUD.gcLeft, HUD.gcFrames = 2, 0
+  end
+  if HUD.gcLeft > 0 then
+    HUD.gcFrames = HUD.gcFrames + 1
+    local okG, done = pcall(collectgarbage, 'step', 120)
+    if not okG or done then HUD.gcLeft = HUD.gcLeft - 1 end
+    if HUD.gcFrames > 600 then pcall(collectgarbage) HUD.gcLeft = 0 end -- safety net
   end
 end
