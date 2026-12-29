@@ -1,5 +1,9 @@
 --[[
-CarMusic v0.15 — CSP *online script* for Assetto Corsa (server-delivered)
+CarMusic v0.16 — CSP *online script* for Assetto Corsa (server-delivered)
+
+v0.16 (spatial playback):
+  - Track each car independently, mute invalid positions, show actual playback mode.
+  - Prefer audible cars over preloads. Track occlusion where supported, mild Doppler.
 
 v0.15 (SONGS tab = playlist):
   - New tab "Songs": add a song by pasting its link, up to HUD.max (20). ONLY THE LINK is saved (on your PC); the title is
@@ -182,15 +186,14 @@ local CFG = {
   debug           = false, -- verbose logging into the CSP log
 
   -- v0.6: 3D sound + cockpit / outside mix
-  spatialMin      = 6,    -- m : inside this distance the 3D engine does not fade the music and the panning is soft;
-                          --     beyond it the game fades it naturally (like every other sound in the game)
+  spatialMin      = 4.5,  -- m, fixed FMOD reference distance set when creating the player
+  occlusion       = true, -- requires track support
   edgeFadeFrom    = 0.6,  -- (3D mode) our own fade-out starts at this part of the hearing distance and reaches 0 at 100 %
   emitHeight      = 0.6,  -- m : the music comes from this high above the car's origin
-  doppler         = 0,    -- 0 = off. 0.3 .. 1 = pitch shift when cars drive past (EXPERIMENTAL, not tested in game)
+  doppler         = 0.15, -- set to 0 for constant pitch
   envSmooth       = 5,    -- how fast levels follow a camera change (higher = faster)
   defOutside      = 70,   -- % : outside volume used when auto is switched off the first time
   defCabin        = 45,   -- % : default "cabin muffles other cars" while you sit in your own cockpit
-  cabinMin        = 2,    -- m : 3D radius while the camera is inside the playing car (smaller = clearer direction)
   dashFwd         = 0.55, -- m : in the cockpit the music sits this far ahead of the car's centre ...
   dashUp          = 0.40, -- m : ... and this high (about where a dashboard / speakers are)
 
@@ -246,8 +249,7 @@ local SND = {
   outside = math.max(0.1, math.min(1, ((store and tonumber(store.outLevel)) or CFG.defOutside) / 100)), -- manual outside volume (same scale as your volume)
   cabin   = math.max(0, math.min(0.8, ((store and tonumber(store.cabin)) or CFG.defCabin) / 100)),
   camCar  = nil,   -- index of the car whose cabin the camera is in right now (nil = camera is outside)
-  threeD  = true,  -- set to false when we found out that 3D players can not be positioned on this PC
-  fail3D  = 0,
+
 }
 -- v0.10: player HUD state (repeat switch + saved songs). Its functions are defined further down.
 local HUD = { repeatOn = (store and tonumber(store.rep) == 1) or false, favs = {}, max = 20, maxChars = 7000,
@@ -431,22 +433,25 @@ end
 local function listenerPosition()
   local ok, pos = pcall(ac.getCameraPosition) -- camera, so free-cam / replay work too
   if ok and pos then return pos end
-  return ac.getCar(0).position
+  return ac.getSim().cameraPosition or ac.getCar(0).position
 end
 
 -- v0.6: is the camera inside a cabin? (cockpit camera or dash camera of the focused car)
 -- (v0.9.1: the helper functions are created once, not every frame)
 local function camInsideCar()
   local sim = ac.getSim()
+  local f = sim.focusedCar
+  if not f or f < 0 then return false end
   local m = sim.cameraMode
   if m == ac.CameraMode.Cockpit or (m == ac.CameraMode.Drivable and sim.driveableCameraMode == ac.DrivableCamera.Dash) then
-    local f = sim.focusedCar
-    return (f and f >= 0) and f or 0
+    return f
   end
-  return false
+  local c = ac.getCar(f)
+  return c and c.isCameraOnBoard and f or false
 end
 local function camNearOwnCar() return ac.getCar(0).position:closerToThan(listenerPosition(), 1.6) end
 local function updateCamState()
+  local prev = SND.camCar
   local ok, inside = pcall(camInsideCar)
   if ok then
     SND.camCar = inside or nil
@@ -454,6 +459,7 @@ local function updateCamState()
     local okG, near = pcall(camNearOwnCar)
     SND.camCar = (okG and near) and 0 or nil
   end
+  if prev ~= SND.camCar then HUD.slotT = 0 end
 end
 
 -- v0.6: level for the music of car `idx` that depends on where the camera is
@@ -554,7 +560,7 @@ local function destroyPlayer(s)
     s.status = nil -- v0.14: no player: no stale "loading..." / "playing" label
   end
   s.player, s.loaded, s.seeked, s.vol = nil, false, false, nil
-  s.audio, s.spatialOK, s.want3D, s.env, s.minD, s.minT = nil, false, false, nil, nil, nil -- v0.6 / v0.7
+  s.audio, s.spatialOK, s.want3D, s.env, s.lostAt, s.envT = nil, false, false, nil, nil, nil -- v0.6 / v0.7
 end
 
 local function dropStream(idx)
@@ -576,17 +582,17 @@ end
 local function makePlayer(url, three)
   local pl
   if three then
-    pl = ui.MediaPlayer(url, { use3D = true, reverbResponse = true, minDistance = CFG.spatialMin, dopplerEffect = CFG.doppler })
+    pl = ui.MediaPlayer(url, { use3D = true, rawOutput = false, useOcclusion = CFG.occlusion, reverbResponse = true, minDistance = CFG.spatialMin, dopplerEffect = CFG.doppler })
   else
     pl = ui.MediaPlayer(url)
   end
-  pl:setAutoPlay(true)
   pl:setVolume(0)
+  pl:setAutoPlay(true)
   return pl
 end
 
 local function createPlayer(s)
-  local three = SND.spatial and SND.threeD and not s.no3D and HUD.solo ~= s.idx -- v0.12: solo = plain stereo
+  local three = SND.spatial and not s.no3D and HUD.solo ~= s.idx -- v0.12: solo = plain stereo
   local ok, p = pcall(makePlayer, s.url, three)
   if not ok and three then -- 3D not supported: plain stereo instead of no music
     log('3D player failed, using plain stereo:', p)
@@ -604,9 +610,7 @@ local function createPlayer(s)
   s.soloMode = HUD.solo == s.idx -- v0.12: made as a solo player (flat stereo)
 end
 
--- v0.6/v0.7: keep the 3D sound of a stream on its car. Returns true while that works.
---   camera inside the playing car -> the music sits at the dashboard with a tight radius (clear direction)
---   camera anywhere else          -> the music comes from the car body, wide radius
+-- Keep the source in car-local axes, transformed to world coordinates every frame.
 local EMIT_POS, EMIT_TMP, EMIT_ZERO = vec3(), vec3(), vec3()
 local function moveEmitter(a, c, inside) -- (a plain function, so no closure is created per frame)
   if inside then
@@ -615,7 +619,9 @@ local function moveEmitter(a, c, inside) -- (a plain function, so no closure is 
   else
     c.position:addScaled(c.up, CFG.emitHeight, EMIT_POS)
   end
-  a:setPosition(EMIT_POS, c.look, c.up, CFG.doppler > 0 and c.velocity or EMIT_ZERO)
+  if not (math.abs(EMIT_POS.x) < math.huge and math.abs(EMIT_POS.y) < math.huge
+      and math.abs(EMIT_POS.z) < math.huge) then return false end
+  return a:setPosition(EMIT_POS, c.look, c.up, CFG.doppler > 0 and c.velocity or EMIT_ZERO) ~= false
 end
 local function placeEmitter(s, c)
   local a = s.audio
@@ -625,20 +631,10 @@ local function placeEmitter(s, c)
     a, s.audio = ev, ev
   end
   local inside = (SND.camCar == s.idx)
-  local okP = pcall(moveEmitter, a, c, inside)
-  if okP then
-    -- radius: leaving the cabin widens it at once (so the volume never dips), entering narrows it smoothly
-    local target = inside and CFG.cabinMin or CFG.spatialMin
-    local cur = s.minD or CFG.spatialMin
-    local dt = math.min(0.1, now - (s.minT or now))
-    s.minT = now
-    if target >= cur then cur = target else cur = math.max(target, cur - 12 * dt) end
-    if cur ~= s.minD then
-      s.minD = cur
-      pcall(rawCall, a, 'setDistanceMin', cur)
-    end
-  end
-  return okP
+  local ok, placed = pcall(moveEmitter, a, c, inside)
+  if ok and placed then return true end
+  s.audio = nil -- reacquire the handle next frame
+  return false
 end
 
 -- ───────────────────────────── own music (sending side) ─────────────────────────────
@@ -979,8 +975,10 @@ function HUD.assignSlots(listener)
           local pri = false
           if SND.camCar == idx then key, pri = key - 2000, true elseif idx == 0 then key, pri = key - 1000, true end
           if (s.fails or 0) > 0 and not s.loaded then key = key + 5000 end -- failed before: only if a slot is free
+          local audible = d < hearDist or HUD.solo == idx
+          if not audible then key = key + 10000 end
           n = n + 1
-          list[n] = { idx = idx, key = key, was = was, pri = pri, ws = ws }
+          list[n] = { idx = idx, key = key, was = was, pri = pri, ws = ws, audible = audible }
         end
       end
     end
@@ -990,7 +988,7 @@ function HUD.assignSlots(listener)
   if n > N then
     -- (v0.13) dwell: a car that would take the slot of a song that is playing must stay "in" for CFG.slotDwell
     local holdersBelow = false
-    for j = N + 1, n do if list[j].was then holdersBelow = true break end end
+    for j = N + 1, n do if list[j].was and list[j].audible then holdersBelow = true break end end
     local changed = false
     for i = 1, N do
       local e = list[i]
@@ -1078,18 +1076,20 @@ local function updatePlayer(s, d, c)
     end
   end
 
-  -- 3b) v0.6: put the 3D sound on the car. Until that worked the stream stays silent, so it can never
-  -- be heard "from the wrong place". If it does not work within 3 s, this stream uses plain stereo.
+  -- A failed update must never leave audio playing at the last valid world position.
   if s.want3D and s.loaded then
-    if placeEmitter(s, c) then
-      s.spatialOK = true
-    elseif not s.spatialOK and now - s.loadedAt > 3 then
-      log('3D positioning not available, plain stereo for this stream')
-      SND.fail3D = SND.fail3D + 1
-      if SND.fail3D >= 2 then SND.threeD = false end -- the same on every stream: stop trying
-      s.no3D = true
-      destroyPlayer(s) -- recreated as a plain player on the next frame
-      return
+    s.spatialOK = placeEmitter(s, c)
+    if s.spatialOK then
+      s.lostAt = nil
+    else
+      s.lostAt = s.lostAt or now
+      s.slotGain = 0
+      if now - s.lostAt >= 3 then
+        log('3D unavailable for car', s.idx, 'using stereo for this stream')
+        s.no3D = true
+        destroyPlayer(s)
+        return
+      end
     end
   end
 
@@ -1105,8 +1105,8 @@ local function updatePlayer(s, d, c)
   s.slotGain = sg
   local three = s.want3D and s.spatialOK
   local vol = (three and edgeGain(d) or distanceVolume(d)) * masterVolume * (carGain[s.idx] or 1) * s.env * sg
-  if s.want3D and not s.spatialOK then vol = 0 end
-  if math.abs(vol - (s.vol or -1)) > 0.01 then
+  if not s.loaded or (s.want3D and not s.spatialOK) or not (vol > 0) then vol = 0 end
+  if s.vol == nil or (vol == 0 and s.vol ~= 0) or math.abs(vol - s.vol) > 0.0005 then
     s.vol = vol
     call(p, 'setVolume', vol)
   end
@@ -1441,7 +1441,11 @@ local function statusText(s)
   if HUD.isMuted(s.idx) then return 'muted' end
   if s.status == 'failed' then return s.dead and 'failed (gave up)' or 'failed, retrying' end
   if s.status == 'loading' then return 'loading...' end
-  if s.player then return HUD.solo == s.idx and 'solo' or 'playing' end
+  if s.player then
+    if HUD.solo == s.idx then return 'solo' end
+    if not s.want3D then return 'stereo' end
+    return s.spatialOK and '3D' or 'locating...'
+  end
   if s.limited then return 'over limit' end -- v0.11: closer songs have the slots
   return 'out of range' -- no player: too far away, the clock keeps running
 end
@@ -2226,7 +2230,15 @@ local function drawSettingsTab()
   cardEnd()
 
   -- v0.6 / v0.7: 3D sound
-  cardBegin('sound', '3D SOUND', SND.mix and 'ON' or 'OFF', SND.mix and T_OK or T_OFF)
+  local active, fallback = false, false
+  for _, s in pairs(streams) do
+    if s.player and not s.soloMode then
+      active = active or s.spatialOK
+      fallback = fallback or s.no3D
+    end
+  end
+  cardBegin('sound', '3D SOUND', fallback and 'FALLBACK' or active and '3D' or 'IDLE',
+    fallback and T_WARN or active and T_OK or T_OFF)
   if toggle('##cm_mix', 'Cockpit louder, outside quieter', SND.mix, IX, IW) then
     SND.mix = not SND.mix
     saveSnd('mix', SND.mix and 1 or 0)
@@ -2254,9 +2266,9 @@ local function drawSettingsTab()
     if math.abs(cv - SND.cabin * 100) > 0.01 then SND.cabin = cv / 100 end
     if crel then saveSnd('cabin', math.floor(crel + 0.5)) end
   end
-  if not SND.threeD then
+  if fallback then
     gap(2)
-    textRow('3D position does not work on this PC, plain stereo is used.', T_WARN.fg, ui.Font.Small, 16)
+    textRow('Some streams use stereo. Check the Mute tab for details.', T_WARN.fg, ui.Font.Small, 16)
   elseif LAY.hints then
     gap(2)
     textRow('Inside the playing car = full volume. Only changes what you hear.', COL.dim, ui.Font.Small, 16)
@@ -2616,7 +2628,7 @@ local okChat, errChat = pcall(function() ac.onChatMessage(function(message, send
   return true -- hide our own command text from the chat window
 end) end)
 if not okChat then ac.log('[CarMusic] could not hook the chat (chat commands are off): ' .. tostring(errChat)) end
-ac.log(string.format('[CarMusic] v0.15 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
+ac.log(string.format('[CarMusic] v0.16 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
   okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED', SND.spatial and 'on' or 'off'))
 
 -- ───────────────────────────── main loop ─────────────────────────────
