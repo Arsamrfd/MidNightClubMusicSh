@@ -1131,6 +1131,32 @@ function HUD.prevSong()
   HUD.playFav((i - 2) % #HUD.favs + 1)
 end
 
+-- v0.19: keyboard / wheel shortcuts for next / previous song (bound at the bottom of the Music tab, kept in controls.ini)
+pcall(function()
+  HUD.keyNext = ac.ControlButton('imc.music/Next song')
+  HUD.keyPrev = ac.ControlButton('imc.music/Previous song')
+end)
+
+-- d = 1 next, -1 previous. A passenger changes the host car's song, everybody else their own
+function HUD.skip(d)
+  local n = #HUD.favs
+  if n == 0 then notify('Your Songs list is empty. Add links in the Songs tab (or tap the heart).') return end
+  local c = HUD.cabin
+  local rider = c and c.seat > 0
+  local url
+  if rider then url = streams[c.host] and streams[c.host].url else url = HUD.current() end
+  local i = HUD.favIndex(url or '')
+  local k = i and (i - 1 + d) % n + 1 or (d > 0 and 1 or n)
+  if rider then HUD.route(1, 0, HUD.favs[k]) else HUD.playFav(k) end
+end
+
+function HUD.pollKeys()
+  local ok, typing = pcall(function() return ac.getUI().wantCaptureText end)
+  if ok and typing then return end
+  if HUD.keyNext and HUD.keyNext:pressed() then HUD.skip(1) end
+  if HUD.keyPrev and HUD.keyPrev:pressed() then HUD.skip(-1) end
+end
+
 -- ───────────────────────────── v0.12: solo + per-player volume ─────────────────────────────
 -- v0.14: a mute belongs to the PERSON, not to the car slot. The driver's name is remembered; script.update ends the mute
 -- when that player leaves or another driver sits in the slot (slots are reused all the time on a server).
@@ -2305,6 +2331,17 @@ local function drawMusicTab(own, count)
     textRow('Your volume for all car music. Only you hear the change.', COL.dim, ui.Font.Small, 16)
   end
   cardEnd()
+
+  if HUD.keyNext and HUD.keyPrev then
+    cardBegin('keys', 'SHORTCUTS', nil, T_INFO)
+    for _, row in ipairs({ { 'Next song', HUD.keyNext }, { 'Previous song', HUD.keyPrev } }) do
+      textRow(row[1], COL.text, ui.Font.Small, 16)
+      ui.setCursorX(IX)
+      row[2]:control(vec2(IW, 28))
+      gap(4)
+    end
+    cardEnd()
+  end
 end
 
 -- ── Mute tab
@@ -3055,6 +3092,7 @@ function script.update(dt)
     startOwn(pd[1], pd[2])
   end
   if not HUD.riding() and uiTab=='cabin' then uiTab='music' end
+  if HUD.pollKeys then pcall(HUD.pollKeys) end
   updateCamState()
   local listener = listenerPosition()
 
