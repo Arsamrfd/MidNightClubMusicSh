@@ -1,5 +1,8 @@
 --[[
-CarMusic v0.18 — CSP *online script* for Assetto Corsa (server-delivered)
+CarMusic v0.19 — CSP *online script* for Assetto Corsa (server-delivered)
+
+v0.19:
+  - Saved song list: 80 songs, stored more safely. Cabin Music tab has no voice button (see the Mic tab).
 
 v0.18:
   - 13 m reference distance for car audio. Solo retains full-range monitoring.
@@ -11,7 +14,7 @@ v0.16 (spatial playback):
   - Prefer audible cars over preloads. Track occlusion where supported, mild Doppler.
 
 v0.15 (SONGS tab = playlist):
-  - New tab "Songs": add a song by pasting its link, up to HUD.max (20). ONLY THE LINK is saved (on your PC); the title is
+  - New tab "Songs": add a song by pasting its link, up to HUD.max (80). ONLY THE LINK is saved (on your PC); the title is
     read from the link. It is the same list the heart button on the Music tab fills.
   - Click a song to play it. Hover a song and two icons appear: edit (change the link) and delete.
   - Next / Previous (HUD buttons) use this list.
@@ -236,7 +239,7 @@ local musicEvent        -- assigned below (ac.OnlineEvent send function)
 -- v0.2: UI state + persistent settings (volume and last link survive restarts)
 local store = nil
 pcall(function() store = ac.storage({ volume = CFG.defVolume, volSet = 0, gains = '', lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600,
-  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin, rep = 0, favs = '', maxSongs = CFG.defMaxSongs }) end)
+  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin, rep = 0, favs = '', favs2 = '', favs3 = '', favs4 = '', favs5 = '', favs6 = '', maxSongs = CFG.defMaxSongs }) end)
 -- v0.12: 65 % unless the player chose a value themselves (volSet = 1, or a saved value that is not the old default 80)
 local savedVol = store and tonumber(store.volume)
 local keepVol = store and (tonumber(store.volSet) == 1 or (savedVol and savedVol ~= 80))
@@ -254,7 +257,7 @@ local SND = {
 
 }
 -- v0.10: player HUD state (repeat switch + saved songs). Its functions are defined further down.
-local HUD = { repeatOn = (store and tonumber(store.rep) == 1) or false, favs = {}, max = 20, maxChars = 7000,
+local HUD = { repeatOn = (store and tonumber(store.rep) == 1) or false, favs = {}, max = 80, maxChars = 80 * (CFG.maxUrlLong + 1),
   -- v0.15: song list tab
   dead = {}, titles = {}, addText = '', editIdx = nil, editText = '', editFocus = false,
   -- v0.11: songs heard at once + the list used to rank the streams
@@ -425,11 +428,29 @@ function HUD.expandUrl(w)
   return (sc == 's' and 'https://' or 'http://') .. rest
 end
 
--- v0.10: saved songs (heart). Stored as one text, links separated by a space (links can not contain spaces).
-if store and type(store.favs) == 'string' then
-  for u in store.favs:gmatch('%S+') do
-    if #HUD.favs < HUD.max and validUrl(u) then HUD.favs[#HUD.favs + 1] = u end
+-- v0.10: saved songs (heart). Links separated by a space (links can not contain spaces).
+-- v0.19: up to 80 songs. Split over several storage keys, plus a backup file in Documents\Assetto Corsa\cfg so the
+-- list also survives a change of the script address (CSP keeps ac.storage separately for each script).
+HUD.favKeys = { 'favs', 'favs2', 'favs3', 'favs4', 'favs5', 'favs6' }
+pcall(function() HUD.favFile = ac.getFolder(ac.FolderID.Cfg) .. '/imc_music_songs.txt' end)
+do
+  local text
+  pcall(function() text = io.load(HUD.favFile) end)
+  if type(text) ~= 'string' or not text:match('%S') then
+    local parts = {}
+    for _, key in ipairs(HUD.favKeys) do
+      if store and type(store[key]) == 'string' then parts[#parts + 1] = store[key] end
+    end
+    text = table.concat(parts, ' ')
   end
+  local seen = {}
+  for u in text:gmatch('%S+') do
+    if #HUD.favs < HUD.max and not seen[u] and validUrl(u) then
+      seen[u] = true
+      HUD.favs[#HUD.favs + 1] = u
+    end
+  end
+  if #HUD.favs > 0 then pcall(function() io.save(HUD.favFile, table.concat(HUD.favs, '\n')) end) end
 end
 
 local function listenerPosition()
@@ -461,7 +482,10 @@ local function updateCamState()
     local okG, near = pcall(camNearOwnCar)
     SND.camCar = (okG and near) and 0 or nil
   end
-  if HUD.cabin and HUD.cabin.seat>0 then SND.camCar=HUD.cabin.host end
+  if HUD.cabin and HUD.cabin.seat>0 then -- passenger: inside only while the camera really is in the host car
+    local c = ac.getCar(HUD.cabin.host)
+    SND.camCar = (c and listenerPosition():closerToThan(c.position, 2.4)) and HUD.cabin.host or nil
+  end
   if prev ~= SND.camCar then HUD.slotT = 0 end
 end
 
@@ -544,8 +568,129 @@ local function setMasterVolume(pct, persist) -- persist == false: only change it
   if store and persist ~= false then pcall(function() store.volume = math.floor(masterVolume * 100 + 0.5) store.volSet = 1 end) end
 end
 
+-- ───────────────────────────── cabin reverb ─────────────────────────────
+-- ui.MediaPlayer has no DSP support. So while the camera is inside the cabin car, the song file is downloaded once
+-- and played by ac.AudioEvent with a small-room reverb. The MediaPlayer keeps running muted as the clock.
+-- If anything fails (live radio, unsupported format, CSP refuses the file) the normal sound simply stays.
+HUD.rv = { amount = 35, cache = {}, order = {}, n = 0, maxBytes = 30 * 1024 * 1024, maxDur = 1200 }
+pcall(function()
+  HUD.rv.store = ac.storage({ amount = 35 }, 'IMC54reverb')
+  HUD.rv.amount = math.max(0, math.min(100, tonumber(HUD.rv.store.amount) or 35))
+end)
+
+function HUD.rv.set(v)
+  HUD.rv.amount = math.max(0, math.min(100, math.floor(v + 0.5)))
+  pcall(function() HUD.rv.store.amount = HUD.rv.amount end)
+end
+
+function HUD.rv.drop(s)
+  local r = s.rv
+  s.rv = nil
+  if r and r.ev then pcall(function() r.ev.volume = 0 r.ev:stop() r.ev:dispose() end) end
+end
+
+local function audioExt(b) -- only formats the game's FMOD can certainly open
+  local a, c = b:byte(1), b:byte(2)
+  if b:sub(1, 3) == 'ID3' or (a == 0xFF and (c == 0xFB or c == 0xF3 or c == 0xF2)) then return '.mp3' end
+  if b:sub(1, 4) == 'OggS' then return '.ogg' end
+  if b:sub(1, 4) == 'RIFF' then return '.wav' end
+  if b:sub(1, 4) == 'fLaC' then return '.flac' end
+end
+
+function HUD.rv.fetch(url)
+  local e = { state = 'loading' }
+  HUD.rv.cache[url] = e
+  local function fail(why)
+    e.state = 'failed'
+    ac.log('[CarMusic] cabin reverb off for this song: ' .. tostring(why):sub(1, 200))
+  end
+  local ok, why = pcall(web.get, url, function(err, res)
+    local done, reason = pcall(function()
+      assert(not err and res and res.status >= 200 and res.status < 300, err or 'download failed')
+      local body = res.body
+      assert(body and #body > 1000 and #body <= HUD.rv.maxBytes, 'file is empty or larger than 30 MB')
+      local ext = assert(audioExt(body), 'format without reverb support (use mp3 / ogg / wav / flac)')
+      HUD.rv.n = HUD.rv.n + 1
+      -- unique name: CSP reuses an already loaded file when the name is the same
+      local path = ac.getFolder(ac.FolderID.AppDataTemp) .. '/imc_cabin_' .. os.time() .. '_' .. HUD.rv.n .. ext
+      io.save(path, body)
+      assert(io.fileExists(path), 'CSP did not allow saving the file')
+      e.path, e.state = path, 'ready'
+      HUD.rv.order[#HUD.rv.order + 1] = url
+      while #HUD.rv.order > 3 do -- keep only the last few files on disk
+        local old = table.remove(HUD.rv.order, 1)
+        local o = HUD.rv.cache[old]
+        HUD.rv.cache[old] = nil
+        if o and o.path then pcall(io.deleteFile, o.path) end
+      end
+    end)
+    if not done then fail(reason) end
+  end)
+  if not ok then fail(why) end
+end
+
+local function reverbStart(r, path)
+  local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = true, dsp = { ac.AudioDSP.SFXReverb } }, false)
+  r.ev = ev
+  ev.volume = 0
+  ev.cameraInteriorMultiplier, ev.cameraExteriorMultiplier, ev.cameraTrackMultiplier = 1, 1, 1
+  -- SFXReverb: decay ms, early ms, late ms, HF ref, HF decay %, diffusion, density, shelf Hz, shelf dB, high cut, early/late %
+  for i, v in ipairs({ 280, 4, 7, 4500, 55, 100, 100, 250, 2, 7000, 65 }) do ev:setDSPParameter(0, i - 1, v) end
+  ev:setDSPParameter(0, 12, 0) -- dry signal unchanged
+  ev:start()
+end
+
+-- returns true when the reverb copy is in sync and audible (the MediaPlayer must then be silent)
+function HUD.rv.update(s, want, vol, clock)
+  if not want then
+    if s.rv then HUD.rv.drop(s) end
+    return false
+  end
+  local e = HUD.rv.cache[s.url]
+  if not e then HUD.rv.fetch(s.url) return false end
+  if e.state ~= 'ready' then return false end
+  local r = s.rv
+  if not r then r = { nextSeek = 0, tries = 0, born = now } s.rv = r end
+  local ok, synced = pcall(function()
+    if not r.ev then reverbStart(r, e.path) end
+    local t = r.ev:getTimelinePosition()
+    if t < 0 then assert(now - r.born < 4, 'file could not be played') return false end
+    local good = math.abs(t - clock) <= 0.35
+    if good then
+      r.tries = 0
+    elseif now >= r.nextSeek then
+      r.ev:seek(clock + 0.05)
+      r.nextSeek, r.tries = now + 1.2, r.tries + 1
+      assert(r.tries <= 6, 'could not keep in sync')
+    end
+    r.ev.volume = good and vol or 0
+    r.ev:setDSPParameter(0, 11, -24 + HUD.rv.amount * 0.18) -- wet level, dB
+    return good
+  end)
+  if not ok then
+    e.state = 'failed'
+    ac.log('[CarMusic] cabin reverb off for this song: ' .. tostring(synced):sub(1, 200))
+    HUD.rv.drop(s)
+    return false
+  end
+  r.on = synced
+  return synced
+end
+
+function HUD.rv.label(s)
+  if HUD.rv.amount <= 0 then return 'Reverb off' end
+  if not s then return 'Reverb starts with the music' end
+  if s.rv and s.rv.on then return 'Reverb active' end
+  local e = HUD.rv.cache[s.url]
+  if e and e.state == 'failed' then return 'No reverb for this link (normal sound)' end
+  if s.loaded and s.seeked and not s.seekable then return 'No reverb on live radio' end
+  if e and e.state == 'loading' then return 'Reverb loading...' end
+  return 'Reverb works from inside the car'
+end
+
 -- ───────────────────────────── player lifecycle ─────────────────────────────
 local function destroyPlayer(s)
+  HUD.rv.drop(s)
   if s.player then
     -- FIX: ui.MediaPlayer has no dispose(). The stream is closed when the object is garbage-collected,
     -- so silence + pause it now and force a GC soon (see needGC in script.update)
@@ -887,7 +1032,15 @@ function HUD.favIndex(url)
 end
 
 function HUD.saveFavs()
-  if store then pcall(function() store.favs = table.concat(HUD.favs, ' ') end) end
+  if store then
+    local parts, k = {}, 1
+    for _, u in ipairs(HUD.favs) do
+      if parts[k] and #parts[k] + #u + 1 > 6500 then k = k + 1 end
+      parts[k] = parts[k] and (parts[k] .. ' ' .. u) or u
+    end
+    for i, key in ipairs(HUD.favKeys) do pcall(function() store[key] = parts[i] or '' end) end
+  end
+  pcall(function() io.save(HUD.favFile, table.concat(HUD.favs, '\n')) end)
 end
 
 -- link of the song the HUD is showing (playing or paused)
@@ -1054,7 +1207,7 @@ function HUD.assignSlots(listener)
         else
           local key = d - (was and CFG.slotKeep or 0)
           local pri = false
-          if SND.camCar == idx then key, pri = key - 2000, true elseif idx == 0 then key, pri = key - 1000, true end
+          if SND.camCar == idx or (HUD.cabin and HUD.cabin.host == idx) then key, pri = key - 2000, true elseif idx == 0 then key, pri = key - 1000, true end
           if (s.fails or 0) > 0 and not s.loaded then key = key + 5000 end -- failed before: only if a slot is free
           local audible = d < hearDist or HUD.solo == idx
           if not audible then key = key + 10000 end
@@ -1179,6 +1332,10 @@ local function updatePlayer(s, d, c, listener)
   -- Native FMOD handles its own rolloff. Mirror it only in the balance path.
   if not s.spatialOK and d > CFG.spatialMin then vol = vol * CFG.spatialMin / d end
   if not s.loaded or not (vol > 0) then vol = 0 end
+  local wet = HUD.rv.amount > 0 and HUD.cabin and HUD.cabin.host == s.idx and SND.camCar == s.idx
+    and s.loaded and s.seekable and s.dur and s.dur < HUD.rv.maxDur and true or false
+  local clock = wet and (call(p, 'currentTime') or streamPosition(s)) or 0
+  if HUD.rv.update(s, wet, vol, clock) then vol = 0 end
   if s.vol == nil or (vol == 0 and s.vol ~= 0) or math.abs(vol - s.vol) > 0.0005 then
     local ok = pcall(rawCall, p, 'setVolume', vol)
     if ok then s.vol = vol elseif vol == 0 then destroyPlayer(s) end
@@ -1665,7 +1822,7 @@ do
 local ok,why=pcall(function()
   local A=ac.StructItem
   local I=A.int32
-  local b=ac.connect({A.key('IMC53_Cabin'),beat=I(),token=I(),host=I(),driver=I(),seat=I(),mask=I(),right=I(),stopped=I(),x=I(),y=I(),duck=I(),allow=I(),share=I(),u1=I(),u2=I(),u3=I(),u4=I(),
+  local b=ac.connect({A.key('IMC54_Cabin'),voice=I(),beat=I(),token=I(),host=I(),driver=I(),seat=I(),mask=I(),right=I(),stopped=I(),x=I(),y=I(),duck=I(),allow=I(),share=I(),u1=I(),u2=I(),u3=I(),u4=I(),
     cmd=I(),arg=I(),ticket=I(),seq=I(),wire=A.string(160),rx=I(),rxarg=I(),rxid=I(),rxwire=A.string(160)})
 
   local last=b.rxid
@@ -1783,9 +1940,13 @@ local ok,why=pcall(function()
   function HUD.cabinTab()
     if not HUD.cabin then return end
     local s=streams[b.host]
-    cardBegin('imcStereo','CABIN MUSIC',b.duck==1 and 'PTT' or (s and fmtTime(streamPosition(s)) or 'IDLE'),T_ACC)
+    cardBegin('imcStereo','CABIN MUSIC',s and fmtTime(streamPosition(s)) or 'IDLE',T_ACC)
     textRow(driverName(b.host),COL.dim,ui.Font.Small)
     textRow(s and trackName(s.url) or 'Paused or idle',COL.text)
+    local rv, rvActive, rvDone = slider('##reverb54', HUD.rv.amount, 0, 100,
+      function(x) return 'Cabin reverb  ' .. math.floor(x + 0.5) .. '%' end, IX, IW, T_ACC)
+    if rvDone then HUD.rv.set(rv) elseif rvActive then HUD.rv.amount = math.floor(rv + 0.5) end -- save on release only
+    textRow(HUD.rv.label(s), COL.dim, ui.Font.Small)
     if button('##guest53','Share Music with Others   /   '..(b.share==1 and 'ON' or 'OFF'),IX,IW,27,'accent') then command(10,1-b.share) end
     do
       local function row(items)
@@ -1824,17 +1985,21 @@ end)
 if not ok then ac.log('Optional IMC Cabin: '..tostring(why)) end
 end
 
+-- Cabin Music tab: while you share a car. Passenger (seat > 0), or driver (seat 0) with somebody on board
+function HUD.riding() return HUD.cabin ~= nil and (HUD.cabin.seat > 0 or HUD.cabin.mask > 0) end
+
 local function drawTabs(W, count, y)
-  if HUD.cabin then TABS[5]=TABS[5] or {'cabin','Cabin Music'} TABS[5][2]=W>=400 and 'Cabin Music' or 'Cabin' else TABS[5]=nil end
+  local riding = HUD.riding()
+  if riding then TABS[5]=TABS[5] or {'cabin','Cabin Music'} TABS[5][2]=W>=400 and 'Cabin Music' or 'Cabin' else TABS[5]=nil end
   local x = PAD
   local padX = LAY.narrow and 16 or 24
   for i = 1, #TABS do
     local key, name = TABS[i][1], TABS[i][2]
     if key == 'mute' and count > 0 then name = name .. '  ' .. count end
-    if HUD.cabin then
+    if riding then
       if key=='mute' then name='Mute' elseif key=='settings' and W<390 then name='Setup' end
     end
-    local w = HUD.cabin and ((W-2*PAD-16)*(i==5 and .29 or .1775)) or textW(name)+padX
+    local w = riding and ((W-2*PAD-16)*(i==5 and .29 or .1775)) or textW(name)+padX
     ui.setCursor(vec2(x, y))
     if ui.invisibleButton('##tab_' .. key, vec2(w, 26)) then uiTab = key end
     local hov = ui.itemHovered()
@@ -2601,7 +2766,7 @@ local function drawPanel()
     if uiTab == 'mute' then drawMuteTab(count)
     elseif uiTab == 'songs' then drawSongsTab()
     elseif uiTab == 'settings' then drawSettingsTab()
-    elseif uiTab == 'cabin' and HUD.cabin then HUD.cabinTab()
+    elseif uiTab == 'cabin' and HUD.riding() then HUD.cabinTab()
     else drawMusicTab(own, count) end
   end)
 
@@ -2889,7 +3054,7 @@ function script.update(dt)
     HUD.pending = nil
     startOwn(pd[1], pd[2])
   end
-  if not HUD.cabin and uiTab=='cabin' then uiTab='music' end
+  if not HUD.riding() and uiTab=='cabin' then uiTab='music' end
   updateCamState()
   local listener = listenerPosition()
 
