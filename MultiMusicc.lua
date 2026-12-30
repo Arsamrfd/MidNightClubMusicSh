@@ -461,6 +461,7 @@ local function updateCamState()
     local okG, near = pcall(camNearOwnCar)
     SND.camCar = (okG and near) and 0 or nil
   end
+  if HUD.cabin and HUD.cabin.seat>0 then SND.camCar=HUD.cabin.host end
   if prev ~= SND.camCar then HUD.slotT = 0 end
 end
 
@@ -618,7 +619,8 @@ local EMIT_POS, EMIT_TMP, EMIT_ZERO = vec3(), vec3(), vec3()
 local function moveEmitter(s, c)
   local inside = SND.camCar == s.idx
   if inside then
-    c.position:addScaled(c.look, CFG.dashFwd, EMIT_TMP)
+    local rear=HUD.cabin and HUD.cabin.host==s.idx and HUD.cabin.seat>=2
+    c.position:addScaled(c.look, CFG.dashFwd-(rear and .32 or 0), EMIT_TMP)
     EMIT_TMP:addScaled(c.up, CFG.dashUp, EMIT_POS)
   else
     c.position:addScaled(c.up, CFG.emitHeight, EMIT_POS)
@@ -706,7 +708,16 @@ end
 local function sendState(force)
   local s = streams[0]
   if not (s and s.owner and musicEvent) then return end
-  musicEvent({ cmd = force and 3 or 1, offset = streamPosition(s), url = HUD.wireUrl(s.url) or '' }, true) -- true = also repeat for newly connected players
+  if HUD.private then
+    local b=HUD.cabin
+    if not b or b.seat~=0 then return end
+    for i=1,4 do
+      local id=b['u'..i]
+      if id>=0 then musicEvent({cmd=force and 5 or 4,offset=streamPosition(s),url=HUD.wireUrl(s.url) or ''},false,id) end
+    end
+  else
+    musicEvent({cmd=force and 3 or 1,offset=streamPosition(s),url=HUD.wireUrl(s.url) or ''},true)
+  end
 end
 
 local function stopOwn(silent)
@@ -722,6 +733,11 @@ local function stopOwn(silent)
 end
 
 local function startOwn(url, offset)
+  if HUD.cabin and HUD.cabin.seat>0 then
+    HUD.pending=nil
+    if HUD.route then HUD.route(1,0,url) end
+    return
+  end
   if not HUD.wireUrl(url) then -- v0.14: does not fit in a network message even in the compact form: nobody else could hear it
     notify('This link is too long to share (even compressed). Please use a shorter link.')
     return
@@ -1148,6 +1164,9 @@ local function updatePlayer(s, d, c, listener)
 
   -- 4) volume = distance x your volume x your gain for this car x cockpit / outside level (smoothed)
   local env = HUD.solo == s.idx and 1 or envTarget(s.idx) -- v0.12: solo: no cockpit / outside mix
+  if HUD.cabin and HUD.cabin.host==s.idx then
+    env=env*(HUD.cabin.duck==1 and .38 or .97)
+  elseif HUD.cabin and HUD.solo==nil then env=env*.91 end
   local dtv = math.min(0.1, now - (s.envT or now))
   s.envT = now
   s.env = s.env and (s.env + (env - s.env) * math.min(1, dtv * CFG.envSmooth)) or env
@@ -1180,12 +1199,18 @@ function HUD.startRemote(idx, url, offset)
   end
 end
 
+HUD.privateStreams={}
 local function onMusicEvent(sender, msg)
   if not sender then return end -- FIX: sender is nil if the message doesn't come from a known car
   local idx = sender.index
   if idx == 0 then return end -- ignore echoes of ourselves
 
   local cmd, offset, url = msg.cmd, msg.offset, msg.url -- copy out of the shared proxy
+  if cmd==4 or cmd==5 then
+    if not HUD.cabin or HUD.cabin.host~=idx or sender.sessionID~=HUD.cabin.driver then return end
+    HUD.privateStreams[idx]=sender.sessionID
+    cmd=cmd==4 and 1 or 3
+  elseif cmd==1 or cmd==2 or cmd==3 then HUD.privateStreams[idx]=nil end
   url = HUD.expandUrl(url) -- v0.14: compact long link -> normal link
 
   if cmd == 2 then
@@ -1635,13 +1660,181 @@ end
 -- ── tab bar
 local TABS = { { 'music', 'Music' }, { 'songs', 'Songs' }, { 'mute', 'Mute' }, { 'settings', 'Settings' } }
 
+-- IMC Cabin 5.3. Only the local driver emits CarMusic_v1.
+do
+local ok,why=pcall(function()
+  local A=ac.StructItem
+  local I=A.int32
+  local b=ac.connect({A.key('IMC53_Cabin'),beat=I(),token=I(),host=I(),driver=I(),seat=I(),mask=I(),right=I(),stopped=I(),x=I(),y=I(),duck=I(),allow=I(),share=I(),u1=I(),u2=I(),u3=I(),u4=I(),
+    cmd=I(),arg=I(),ticket=I(),seq=I(),wire=A.string(160),rx=I(),rxarg=I(),rxid=I(),rxwire=A.string(160)})
+
+  local last=b.rxid
+  local beat=b.beat
+  local seen=-10
+  local function execute(op,wire)
+    local s=streams[0]
+    if op==1 then
+      local url=HUD.expandUrl(wire)
+      if validUrl(url) and HUD.wireUrl(url) then playLink(url) end
+    elseif op==2 then
+      if s then pauseOwn() elseif resumeUrl then playLink(resumeUrl) end
+    elseif op==3 or op==4 then
+      if s and s.seekable and s.dur then seekOwn(streamPosition(s)+(op==3 and -15 or 15)) end
+    end
+  end
+  local lastMask,refresh='',0
+  function HUD.cabinUpdate()
+    if beat~=b.beat then beat=b.beat seen=now end
+    local c=ac.getCar(b.host)
+    HUD.cabin=beat>0 and now-seen<1 and c and c.isConnected and c.sessionID==b.driver and b or nil
+    for i,id in pairs(HUD.privateStreams) do
+      if not HUD.cabin or b.host~=i or b.driver~=id then
+        HUD.privateStreams[i]=nil HUD.deferred[i]=nil dropStream(i)
+      end
+    end
+    if not HUD.cabin then
+      if HUD.private then
+        HUD.pending=nil
+        if streams[0] then stopOwn(true) end
+        HUD.private=false
+      end
+      last=b.rxid
+      if uiTab=='cabin' then uiTab='music' end
+      return
+    end
+    if b.seat>0 then
+      if streams[0] then stopOwn(true) end
+      HUD.pending=nil HUD.private=false
+    else
+      local private=b.share==0
+      local mask=table.concat({b.u1,b.u2,b.u3,b.u4},'/')
+      if private~=not not HUD.private then
+        HUD.private=private
+        if private and musicEvent then musicEvent({cmd=2,offset=0,url=''},true) end
+        sendState(true) refresh=now+3
+      elseif lastMask~=mask or (private and now>=refresh) then
+        sendState() refresh=now+3
+      end
+      lastMask=mask
+    end
+    if last~=b.rxid then
+      last=b.rxid
+      if b.host==0 and b.seat==0 and b.allow==1 and b.mask>0 then execute(b.rx,b.rxwire) end
+    end
+  end
+  local function command(op,arg,url)
+    local wire=''
+    if url then
+      local problem=urlProblem(url)
+      if problem then notify(problem) return end
+      wire=HUD.wireUrl(url)
+      if not wire then notify('Link too long to share') return end
+    end
+    if op<10 and b.seat==0 then execute(op,wire) return end
+
+    b.ticket=b.token b.cmd=op b.arg=arg or 0 b.wire=wire b.seq=(b.seq+1)%10000000
+  end
+  HUD.route=command
+  local function occupied(n)
+    return n==0 or math.floor(b.mask/2^(n-1))%2==1
+  end
+  local names={[0]='Driver','Front','Left','Mid','Right'}
+  local red,grey=rgbm(.78,.15,.19,1),rgbm(.24,.27,.32,1)
+  local function seats()
+    local count=1
+    for i=1,4 do if occupied(i) then count=count+1 end end
+    cardBegin('imcSeats','SEATS',count==5 and 'FULL' or count..' / 5',count==5 and T_BAD or T_ACC)
+    local size=math.min(54,math.floor((IW-24)/3))
+    local y=ui.getCursorY()
+    local function seat(n,col,row)
+      local x=IX+IW*.5+(col-1)*(size+9)-size*.5
+      local p=vec2(x,y+row*(size+8))
+      local q=p+vec2(size,size)
+      ui.setCursor(p)
+      local clicked=ui.invisibleButton('##seat52_'..n,vec2(size,size))
+      local taken=occupied(n)
+      if not taken and b.seat>0 then
+        hand()
+        if clicked then
+          if b.stopped==1 then command(11,n) else notify('Stop before changing seats') end
+        end
+      end
+      ui.drawRectFilled(p,q,taken and red or grey,8)
+      if n==b.seat then ui.drawRect(p,q,COL.white,8,ui.CornerFlags.All,2) end
+      ui.drawTextClipped(n==b.seat and 'YOU' or names[n],p,q,COL.white,ALIGN_C,true)
+    end
+    seat(b.right==1 and 1 or 0,0,0)
+    seat(b.right==1 and 0 or 1,2,0)
+    for n=2,4 do seat(n,n-2,1) end
+    ui.setCursor(vec2(IX,y+2*size+14))
+    textRow('Grey = free    /    Red = taken',COL.dim,ui.Font.Small)
+    if b.seat>0 then
+      textRow(b.stopped==1 and 'Select an empty seat' or 'Seat changes at a stop only',COL.text,ui.Font.Small)
+      local function adjust(title,id,value,limit)
+        local v,active,done=slider('##seatAxis'..id,value,-limit,limit,function(t)return string.format('%s   %+.0f cm',title,t)end,IX,IW)
+        if active or done then command(id,math.floor(v+.5)) end
+      end
+      adjust('Left / Right',12,b.x,18)
+      adjust('Down / Up',13,b.y,22)
+    end
+    cardEnd()
+  end
+  local box=''
+  function HUD.cabinTab()
+    if not HUD.cabin then return end
+    local s=streams[b.host]
+    cardBegin('imcStereo','CABIN MUSIC',b.duck==1 and 'PTT' or (s and fmtTime(streamPosition(s)) or 'IDLE'),T_ACC)
+    textRow(driverName(b.host),COL.dim,ui.Font.Small)
+    textRow(s and trackName(s.url) or 'Paused or idle',COL.text)
+    if button('##guest53','Share Music with Others   /   '..(b.share==1 and 'ON' or 'OFF'),IX,IW,27,'accent') then command(10,1-b.share) end
+    do
+      local function row(items)
+        local y=ui.getCursorY()
+        local w=(IW-5*(#items-1))/#items
+        for i,k in ipairs(items) do
+          ui.setCursor(vec2(IX,y))
+          if button('##cab52'..k[1],k[1],IX+(w+5)*(i-1),w,27,'normal') then k[2]() end
+        end
+        ui.setCursor(vec2(IX,y+32))
+      end
+      row({{'-15s',function()command(3)end},{'Play / Pause',function()command(2)end},{'+15s',function()command(4)end}})
+      textRow('Direct audio link',COL.dim,ui.Font.Small)
+      ui.setCursorX(IX) ui.setNextItemWidth(IW)
+      box=ui.inputText('##imc52url',box) or box
+      if button('##play52','Play on this car',IX,IW,28,'accent') then command(1,0,box:match('^%s*(.-)%s*$')) end
+      if #HUD.favs>0 then
+        local function step(d)
+          local i=s and HUD.favIndex(s.url) or nil
+          command(1,0,HUD.favs[i and (i-1+d)%#HUD.favs+1 or (d>0 and 1 or #HUD.favs)])
+        end
+        row({{'Prev saved',function()step(-1)end},{'Next saved',function()step(1)end}})
+      end
+    end
+    cardEnd()
+    seats()
+    if #HUD.favs>0 then
+      cardBegin('imcSaved','MY SONGS')
+      for i,u in ipairs(HUD.favs) do
+        if button('##cabFav'..i,trackName(u),IX,IW,26,'normal') then command(1,0,u) end
+      end
+      cardEnd()
+    end
+  end
+end)
+if not ok then ac.log('Optional IMC Cabin: '..tostring(why)) end
+end
+
 local function drawTabs(W, count, y)
+  if HUD.cabin then TABS[5]=TABS[5] or {'cabin','Cabin Music'} TABS[5][2]=W>=400 and 'Cabin Music' or 'Cabin' else TABS[5]=nil end
   local x = PAD
   local padX = LAY.narrow and 16 or 24
   for i = 1, #TABS do
     local key, name = TABS[i][1], TABS[i][2]
     if key == 'mute' and count > 0 then name = name .. '  ' .. count end
-    local w = textW(name) + padX
+    if HUD.cabin then
+      if key=='mute' then name='Mute' elseif key=='settings' and W<390 then name='Setup' end
+    end
+    local w = HUD.cabin and ((W-2*PAD-16)*(i==5 and .29 or .1775)) or textW(name)+padX
     ui.setCursor(vec2(x, y))
     if ui.invisibleButton('##tab_' .. key, vec2(w, 26)) then uiTab = key end
     local hov = ui.itemHovered()
@@ -2408,6 +2601,7 @@ local function drawPanel()
     if uiTab == 'mute' then drawMuteTab(count)
     elseif uiTab == 'songs' then drawSongsTab()
     elseif uiTab == 'settings' then drawSettingsTab()
+    elseif uiTab == 'cabin' and HUD.cabin then HUD.cabinTab()
     else drawMusicTab(own, count) end
   end)
 
@@ -2689,11 +2883,13 @@ ac.log(string.format('[CarMusic] v0.18 loaded | network event: %s | chat command
 -- ───────────────────────────── main loop ─────────────────────────────
 function script.update(dt)
   now = now + dt
+  if HUD.cabinUpdate and not pcall(HUD.cabinUpdate) then HUD.cabin=nil end
   if HUD.pending and now - lastPlayAt >= 1 then -- a play that had to wait (see startOwn)
     local pd = HUD.pending
     HUD.pending = nil
     startOwn(pd[1], pd[2])
   end
+  if not HUD.cabin and uiTab=='cabin' then uiTab='music' end
   updateCamState()
   local listener = listenerPosition()
 
