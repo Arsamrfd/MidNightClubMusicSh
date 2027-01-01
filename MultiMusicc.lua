@@ -1,5 +1,9 @@
 --[[
-CarMusic v0.19 — CSP *online script* for Assetto Corsa (server-delivered)
+CarMusic v0.21 — CSP *online script* for Assetto Corsa (server-delivered)
+
+v0.21: Search, passenger management, starter-only seeking, driver playback and local bass control.
+
+v0.20: Named local playlists (300 tracks each), cabin timeline, asynchronous media startup and remote player reuse.
 
 v0.19:
   - Saved song list: 80 songs, stored more safely. Cabin Music tab has no voice button (see the Mic tab).
@@ -239,7 +243,7 @@ local musicEvent        -- assigned below (ac.OnlineEvent send function)
 -- v0.2: UI state + persistent settings (volume and last link survive restarts)
 local store = nil
 pcall(function() store = ac.storage({ volume = CFG.defVolume, volSet = 0, gains = '', lastUrl = '', hearDist = 90, notify = 1, themeMC = 1, panelX = 60, panelY = 140, panelW = 440, panelH = 600,
-  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin, rep = 0, favs = '', favs2 = '', favs3 = '', favs4 = '', favs5 = '', favs6 = '', maxSongs = CFG.defMaxSongs }) end)
+  panelMode = 2, pillX = -1, pillY = -1, mix = 1, outAuto = 1, outLevel = CFG.defOutside, cabin = CFG.defCabin, rep = 0, favs = '', favs2 = '', favs3 = '', favs4 = '', favs5 = '', favs6 = '', favs7 = '', favs8 = '', favs9 = '', favs10 = '', favs11 = '', favs12 = '', favs13 = '', favs14 = '', favs15 = '', favs16 = '', favs17 = '', favs18 = '', favs19 = '', favs20 = '', favs21 = '', playlistIndex = '', maxSongs = CFG.defMaxSongs }) end)
 -- v0.12: 65 % unless the player chose a value themselves (volSet = 1, or a saved value that is not the old default 80)
 local savedVol = store and tonumber(store.volume)
 local keepVol = store and (tonumber(store.volSet) == 1 or (savedVol and savedVol ~= 80))
@@ -257,7 +261,7 @@ local SND = {
 
 }
 -- v0.10: player HUD state (repeat switch + saved songs). Its functions are defined further down.
-local HUD = { repeatOn = (store and tonumber(store.rep) == 1) or false, favs = {}, max = 80, maxChars = 80 * (CFG.maxUrlLong + 1),
+local HUD = { repeatOn = (store and tonumber(store.rep) == 1) or false, favs = {}, max = 300, maxChars = 300 * (CFG.maxUrlLong + 1),
   -- v0.15: song list tab
   dead = {}, titles = {}, addText = '', editIdx = nil, editText = '', editFocus = false,
   -- v0.11: songs heard at once + the list used to rank the streams
@@ -429,29 +433,116 @@ function HUD.expandUrl(w)
 end
 
 -- v0.10: saved songs (heart). Links separated by a space (links can not contain spaces).
--- v0.19: up to 80 songs. Split over several storage keys, plus a backup file in Documents\Assetto Corsa\cfg so the
--- list also survives a change of the script address (CSP keeps ac.storage separately for each script).
-HUD.favKeys = { 'favs', 'favs2', 'favs3', 'favs4', 'favs5', 'favs6' }
-pcall(function() HUD.favFile = ac.getFolder(ac.FolderID.Cfg) .. '/imc_music_songs.txt' end)
+-- Slot 1 retains the legacy keys and backup. User input is never a filename.
 do
-  local text
-  pcall(function() text = io.load(HUD.favFile) end)
-  if type(text) ~= 'string' or not text:match('%S') then
-    local parts = {}
-    for _, key in ipairs(HUD.favKeys) do
-      if store and type(store[key]) == 'string' then parts[#parts + 1] = store[key] end
-    end
-    text = table.concat(parts, ' ')
+  local names, active, slots = { 'My Songs' }, 1, 16
+  local keys, layout, stores = {}, {}, { [1] = store }
+  for i=1,21 do
+    local key = i==1 and 'favs' or 'favs'..i
+    keys[i], layout[key] = key, ''
   end
-  local seen = {}
-  for u in text:gmatch('%S+') do
-    if #HUD.favs < HUD.max and not seen[u] and validUrl(u) then
-      seen[u] = true
-      HUD.favs[#HUD.favs + 1] = u
+  local dir
+  pcall(function() dir=ac.getFolder(ac.FolderID.Cfg)..'/imc_music_' end)
+  local function read(name)
+    if not dir then return end
+    local ok,v=pcall(function() return io.load(dir..name..'.txt') end)
+    if ok and type(v)=='string' then return v end
+  end
+  local function write(name,data)
+    if not dir then return false end
+    local ok,result=pcall(function() return io.save(dir..name..'.txt',data) end)
+    return ok and result~=false
+  end
+  local function saveIndex()
+    local rows={tostring(active)}
+    for i=1,slots do
+      if names[i] then rows[#rows+1]=i..' '..names[i] end
+    end
+    local data=table.concat(rows,'\n')
+    local ok=store and pcall(function() store.playlistIndex=data end)
+    if not write('playlists',data) and not ok then notify('Could not save playlist names.') end
+  end
+  local index=(store and store.playlistIndex) or ''
+  if index=='' then index=read('playlists') or '' end
+  for id,name in index:gmatch('\n(%d+) ([^\r\n]+)') do
+    id=tonumber(id)
+    if id>=1 and id<=slots then names[id]=name end
+  end
+  local function filename() return active==1 and 'songs' or 'list_'..active end
+  function HUD.saveFavs()
+    HUD.results,HUD.searchKeys=nil,nil
+    local db,parts,k=stores[active],{},1
+    for _,u in ipairs(HUD.favs) do
+      if parts[k] and #parts[k]+#u+1>6500 then k=k+1 end
+      parts[k]=parts[k] and (parts[k]..' '..u) or u
+    end
+    local ok=db and pcall(function()
+      for i,key in ipairs(keys) do db[key]=parts[i] or '' end
+    end)
+    if not write(filename(),table.concat(HUD.favs,'\n')) and not ok then notify('Could not save songs.') end
+  end
+  function HUD.choose(id,fresh,initial)
+    if not names[id] then return end
+    active=id
+    HUD.results,HUD.searchKeys,HUD.query=nil,nil,""
+    if id>1 and not stores[id] then
+      pcall(function() stores[id]=ac.storage(layout,'IMCMusicList'..id..'_') end)
+    end
+    HUD.favs,HUD.editIdx,HUD.editFocus,HUD.page,HUD.listName={},nil,false,1,''
+    if fresh then HUD.saveFavs() else
+      local data=read(filename())
+      if not data or not data:match('%S') then
+        local db,parts=stores[id],{}
+        if db then for i,key in ipairs(keys) do parts[i]=db[key] or '' end end
+        data=table.concat(parts,' ')
+      end
+      local seen={}
+      for u in data:gmatch('%S+') do
+        if #HUD.favs<HUD.max and not seen[u] and validUrl(u) then
+          seen[u]=true
+          HUD.favs[#HUD.favs+1]=u
+        end
+      end
+    end
+    if not initial then saveIndex() end
+  end
+  function HUD.nameList(create)
+    local name=HUD.listName:match('^%s*(.-)%s*$')
+    if name=='' or #name>64 or name:find('%c') or name:find('##',1,true) then
+      notify('Enter a playlist name (up to 64 bytes).') return
+    end
+    local free
+    for i=1,slots do
+      if names[i] and names[i]:lower()==name:lower() then notify('Name already used.') return end
+      if not names[i] and not free then free=i end
+    end
+    if create then
+      if not free then notify('All 16 playlist slots are in use.') return end
+      names[free]=name
+      HUD.choose(free,true)
+    else
+      names[active],HUD.listName=name,''
+      saveIndex()
     end
   end
-  if #HUD.favs > 0 then pcall(function() io.save(HUD.favFile, table.concat(HUD.favs, '\n')) end) end
+  function HUD.removeEmpty()
+    if active==1 or #HUD.favs>0 then return end
+    names[active]=nil
+    HUD.choose(1)
+  end
+  function HUD.listPicker(id,x,w)
+    ui.setCursorX(x) ui.setNextItemWidth(w)
+    ui.combo('##playlist'..id,names[active],function()
+      for i=1,slots do
+        if names[i] and ui.selectable(names[i]..'##list'..i,i==active) then HUD.choose(i) end
+      end
+    end)
+    return active
+  end
+  local previous=tonumber(index:match('^(%d+)'))
+  HUD.choose(names[previous] and previous or 1,false,true)
 end
+
 
 local function listenerPosition()
   local ok, pos = pcall(ac.getCameraPosition) -- camera, so free-cam / replay work too
@@ -572,9 +663,10 @@ end
 -- ui.MediaPlayer has no DSP support. So while the camera is inside the cabin car, the song file is downloaded once
 -- and played by ac.AudioEvent with a small-room reverb. The MediaPlayer keeps running muted as the clock.
 -- If anything fails (live radio, unsupported format, CSP refuses the file) the normal sound simply stays.
-HUD.rv = { amount = 35, cache = {}, order = {}, n = 0, maxBytes = 30 * 1024 * 1024, maxDur = 1200 }
+HUD.rv = { bass = 0, amount = 35, cache = {}, order = {}, n = 0, maxBytes = 30 * 1024 * 1024, maxDur = 1200 }
 pcall(function()
-  HUD.rv.store = ac.storage({ amount = 35 }, 'IMC54reverb')
+  HUD.rv.store = ac.storage({ amount = 35, bass = 0 }, 'IMC54reverb')
+  HUD.rv.bass=math.max(-6,math.min(24,tonumber(HUD.rv.store.bass) or 0))
   HUD.rv.amount = math.max(0, math.min(100, tonumber(HUD.rv.store.amount) or 35))
 end)
 
@@ -630,13 +722,16 @@ function HUD.rv.fetch(url)
 end
 
 local function reverbStart(r, path)
-  local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = true, dsp = { ac.AudioDSP.SFXReverb } }, false)
+  local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = true, dsp = { ac.AudioDSP.SFXReverb, ac.AudioDSP.ThreeEQ } }, false)
   r.ev = ev
   ev.volume = 0
   ev.cameraInteriorMultiplier, ev.cameraExteriorMultiplier, ev.cameraTrackMultiplier = 1, 1, 1
   -- SFXReverb: decay ms, early ms, late ms, HF ref, HF decay %, diffusion, density, shelf Hz, shelf dB, high cut, early/late %
   for i, v in ipairs({ 280, 4, 7, 4500, 55, 100, 100, 250, 2, 7000, 65 }) do ev:setDSPParameter(0, i - 1, v) end
   ev:setDSPParameter(0, 12, 0) -- dry signal unchanged
+  ev:setDSPParameter(1,3,150) -- FMOD ThreeEQ low/mid crossover (Hz)
+  ev:setDSPParameter(1,0,HUD.rv.bass)
+  ev:setDSPParameter(0,11,-80)
   ev:start()
 end
 
@@ -663,8 +758,14 @@ function HUD.rv.update(s, want, vol, clock)
       r.nextSeek, r.tries = now + 1.2, r.tries + 1
       assert(r.tries <= 6, 'could not keep in sync')
     end
-    r.ev.volume = good and vol or 0
-    r.ev:setDSPParameter(0, 11, -24 + HUD.rv.amount * 0.18) -- wet level, dB
+    local bass=HUD.rv.bass
+    local amount=HUD.cabin and HUD.rv.amount or 0
+    if r.bass~=bass then r.ev:setDSPParameter(1,0,bass) r.bass=bass end
+    if r.amount~=amount then
+      r.ev:setDSPParameter(0,11,amount>0 and -24+amount*.18 or -80)
+      r.amount=amount
+    end
+    r.ev.volume=good and math.min(vol*10^(-math.max(0,bass)*.55/20),1.35*10^(-math.max(0,bass)/20)) or 0
     return good
   end)
   if not ok then
@@ -678,17 +779,27 @@ function HUD.rv.update(s, want, vol, clock)
 end
 
 function HUD.rv.label(s)
-  if HUD.rv.amount <= 0 then return 'Reverb off' end
-  if not s then return 'Reverb starts with the music' end
-  if s.rv and s.rv.on then return 'Reverb active' end
+  if HUD.rv.amount<=0 and HUD.rv.bass==0 then return 'Effects off' end
+  if not s then return 'Effects start with the music' end
+  if s.rv and s.rv.on then return 'Cabin effects active' end
   local e = HUD.rv.cache[s.url]
-  if e and e.state == 'failed' then return 'No reverb for this link (normal sound)' end
-  if s.loaded and s.seeked and not s.seekable then return 'No reverb on live radio' end
-  if e and e.state == 'loading' then return 'Reverb loading...' end
-  return 'Reverb works from inside the car'
+  if e and e.state == 'failed' then return 'Effects unavailable (normal sound)' end
+  if s.loaded and s.seeked and not s.seekable then return 'No effects on live radio' end
+  if e and e.state == 'loading' then return 'Loading effects...' end
+  return 'Effects work inside the car'
 end
 
 -- ───────────────────────────── player lifecycle ─────────────────────────────
+-- Initialize Media Foundation asynchronously, before receiving a song.
+HUD.mediaReady=false
+if not pcall(function()
+  ui.MediaPlayer.supportedAsync(function(ok)
+    HUD.mediaReady=true
+    HUD.unsupported=ok==false
+    if HUD.unsupported then ac.log('[CarMusic] Media Foundation unavailable') end
+  end)
+end) then HUD.mediaReady=true end
+HUD.freePlayers={}
 local function destroyPlayer(s)
   HUD.rv.drop(s)
   if s.player then
@@ -696,7 +807,13 @@ local function destroyPlayer(s)
     -- so silence + pause it now and force a GC soon (see needGC in script.update)
     call(s.player, 'setVolume', 0)
     call(s.player, 'pause')
-    needGC = true
+    -- Detach the URL so an idle decoder cannot keep downloading.
+    if not s.owner and not s.soloMode and not s.balanceOnly and s.loaded
+        and #HUD.freePlayers<2 and pcall(rawCall,s.player,'setSource',nil) then
+      HUD.freePlayers[#HUD.freePlayers+1]={p=s.player,basic=s.basic3D}
+    else
+      needGC=true
+    end
     s.status = nil -- v0.14: no player: no stale "loading..." / "playing" label
   end
   s.player, s.loaded, s.seeked, s.vol = nil, false, false, nil
@@ -738,7 +855,19 @@ end
 
 local function createPlayer(s)
   local solo = HUD.solo == s.idx
-  local ok, p = pcall(makePlayer, s.url, solo, s.basic3D)
+  local ok,p
+  if not solo and not s.owner and #HUD.freePlayers>0 then
+    local entry=table.remove(HUD.freePlayers)
+    ok=pcall(function()
+      entry.p:setVolume(0)
+      call(entry.p,"setBalance",0)
+      entry.p:setAutoPlay(true)
+      entry.p:setSource(s.url)
+      entry.p:play()
+    end)
+    if ok then p,s.basic3D=entry.p,entry.basic end
+  end
+  if not p then ok,p=pcall(makePlayer,s.url,solo,s.basic3D) end
   if (not ok or not p) and not s.basic3D then
     ac.log('[CarMusic] car ' .. s.idx .. ' retrying with basic 3D settings')
     s.basic3D = true
@@ -871,25 +1000,39 @@ local function stopOwn(silent)
     return
   end
   dropStream(0)
+  HUD.dj=nil
   HUD.pending = nil
   resumeUrl, resumePos, resumeDur = nil, nil, nil
   if musicEvent then musicEvent({ cmd = 2, offset = 0, url = '' }, true) end
   if not silent then notify('Music stopped.') end
 end
 
-local function startOwn(url, offset)
+-- nil is the local driver. A passenger ID comes only from the Walk seat bridge.
+function HUD.onBoard(id)
+  local b=HUD.cabin
+  if not b or b.seat~=0 or not id or id<0 then return false end
+  for i=1,4 do if b['u'..i]==id then return true end end
+  return false
+end
+function HUD.driverSeek() return HUD.dj==nil end
+local function startOwn(url, offset, dj)
+  if HUD.riding() and HUD.cabin.allow~=1 then notify('Playback is disabled in this cabin.') return end
   if HUD.cabin and HUD.cabin.seat>0 then
     HUD.pending=nil
     if HUD.route then HUD.route(1,0,url) end
     return
   end
+  if HUD.riding() and now<(HUD.djCooldown or 0) and not HUD.startPending then return end
   if not HUD.wireUrl(url) then -- v0.14: does not fit in a network message even in the compact form: nobody else could hear it
     notify('This link is too long to share (even compressed). Please use a shorter link.')
     return
   end
   -- v0.10: listeners drop new links that come faster than ~1 s apart, so a start that is too soon waits (see script.update)
-  if now - lastPlayAt < 1 then HUD.pending = { url, offset or 0 } return end
+  if HUD.riding() then HUD.djCooldown=now+.34 end
+  if now - lastPlayAt < 1 then HUD.pending = { url, offset or 0, dj } return end
   HUD.pending = nil
+  if dj and not HUD.onBoard(dj) then return end
+  HUD.dj,HUD.nextRights=dj,0
   lastPlayAt = now
   offset = offset or 0
   dropStream(0)
@@ -909,14 +1052,16 @@ local function pauseOwn()
     notify(resumeUrl and 'Already paused. Press play to resume.' or 'Nothing is playing.')
     return
   end
-  local url, pos, dur = s.url, streamPosition(s), s.dur
+  local url, pos, dur, dj = s.url, streamPosition(s), s.dur, HUD.dj
   stopOwn(true)
+  HUD.dj=dj
   resumeUrl, resumePos, resumeDur = url, pos, dur
   notify('Paused at ' .. fmtTime(pos) .. '.')
 end
 
 -- v0.3: jump to a time in the current song (own music only)
-local function seekOwn(t)
+local function seekOwn(t,requester)
+  if requester~=HUD.dj or (requester and not HUD.onBoard(requester)) then return end
   local s = streams[0]
   if not (s and s.owner and s.dur) then return end
   t = math.max(0, math.min(t, s.dur - 1))
@@ -928,11 +1073,12 @@ local function seekOwn(t)
 end
 
 -- v0.3: Play button / /play: same link as the one we stopped -> resume, otherwise start from 0
-local function playLink(url)
+local function playLink(url,dj)
   local own = streams[0]
   if own and own.url == url then notify('Already playing this link.') return end
   local offset = (resumeUrl == url and resumePos) or 0
-  startOwn(url, offset)
+  if resumeUrl==url then dj=HUD.dj end
+  startOwn(url,offset,dj)
 end
 
 -- ───────────────────────────── v0.10: player logic (repeat, saved songs, prev / next) ─────────────────────────────
@@ -1031,17 +1177,6 @@ function HUD.favIndex(url)
   for i = 1, #HUD.favs do if HUD.favs[i] == url then return i end end
 end
 
-function HUD.saveFavs()
-  if store then
-    local parts, k = {}, 1
-    for _, u in ipairs(HUD.favs) do
-      if parts[k] and #parts[k] + #u + 1 > 6500 then k = k + 1 end
-      parts[k] = parts[k] and (parts[k] .. ' ' .. u) or u
-    end
-    for i, key in ipairs(HUD.favKeys) do pcall(function() store[key] = parts[i] or '' end) end
-  end
-  pcall(function() io.save(HUD.favFile, table.concat(HUD.favs, '\n')) end)
-end
 
 -- link of the song the HUD is showing (playing or paused)
 function HUD.current()
@@ -1105,10 +1240,12 @@ function HUD.playFav(i)
   if not u then return end
   uiText = u
   if store then pcall(function() store.lastUrl = u end) end
+  if HUD.riding() then playLink(u) return end
   startOwn(u, 0)
 end
 
 function HUD.restart()
+  if not HUD.driverSeek() then return end
   local s = streams[0]
   if s then
     if s.dur and s.seekable then seekOwn(0) else startOwn(s.url, 0) end
@@ -1358,7 +1495,9 @@ local function updatePlayer(s, d, c, listener)
   -- Native FMOD handles its own rolloff. Mirror it only in the balance path.
   if not s.spatialOK and d > CFG.spatialMin then vol = vol * CFG.spatialMin / d end
   if not s.loaded or not (vol > 0) then vol = 0 end
-  local wet = HUD.rv.amount > 0 and HUD.cabin and HUD.cabin.host == s.idx and SND.camCar == s.idx
+  local listening=HUD.cabin and HUD.cabin.host or 0
+  local wet = (HUD.rv.bass~=0 or (HUD.cabin and HUD.rv.amount>0)) and vol>0
+    and now-(s.loadedAt or now)>2 and listening==s.idx and SND.camCar==s.idx
     and s.loaded and s.seekable and s.dur and s.dur < HUD.rv.maxDur and true or false
   local clock = wet and (call(p, 'currentTime') or streamPosition(s)) or 0
   if HUD.rv.update(s, wet, vol, clock) then vol = 0 end
@@ -1374,7 +1513,7 @@ end
 function HUD.startRemote(idx, url, offset)
   local had = streams[idx] ~= nil
   dropStream(idx)
-  streams[idx] = { url = url, base = offset, t0 = now, idx = idx }
+  streams[idx] = { url = url, base = offset, t0 = now, idx = idx, openAfter = now+0.20 }
   HUD.slotT = 0 -- v0.11: rank the songs again right away
   local c = ac.getCar(idx)
   if not had and notifyNearby and c and c.position:distance(listenerPosition()) < preloadDist() then
@@ -1420,7 +1559,9 @@ local function onMusicEvent(sender, msg)
       return
     end
     lastNew[idx] = now
-  elseif now - (lastEvent[idx] or -10) < (cmd == 3 and 0.15 or 0.8) then
+  elseif cmd==3 and now-(cur.lastSeekMsg or -10)<0.10 then
+    return
+  elseif cmd~=3 and not HUD.deferred[idx] and now-(lastEvent[idx] or -10)<0.8 then
     return
   end
   lastEvent[idx] = now
@@ -1434,6 +1575,7 @@ local function onMusicEvent(sender, msg)
 
   local s = streams[idx]
   if s and s.url == url then
+    if cmd==3 then s.lastSeekMsg=now end
     -- heartbeat: refresh our clock, fix drift if needed
     s.base, s.t0 = offset, now
     if s.player and s.loaded and s.seeked and s.seekable then -- v0.2: never "fix drift" on live streams
@@ -1854,15 +1996,43 @@ local ok,why=pcall(function()
   local last=b.rxid
   local beat=b.beat
   local seen=-10
-  local function execute(op,wire)
+  -- Walk 5.5 forwards a payload only for op 1. This non-URL marker
+  -- stays on the confirmed rider channel. Reject seeks for an old track.
+  local function trackTag(s)
+    local wire=HUD.wireUrl(s.url) or ''
+    local n=0
+    for i=1,#wire do n=(n*31+wire:byte(i))%10000019 end
+    return tostring(n)
+  end
+  local grant,rights
+  pcall(function()
+    grant=ac.OnlineEvent({A.key('IMC_MusicSeek21'),tag=A.string(16),driver=I()},function(c,d)
+      if not c or not HUD.cabin or b.seat<=0 or c.index~=b.host or c.sessionID~=b.driver or d.driver~=b.driver then return end
+      rights={tag=d.tag,driver=b.driver,token=b.token,untilAt=now+5}
+    end)
+  end)
+  function HUD.canSeek(s)
+    if b.seat==0 then return HUD.driverSeek() end
+    return s and rights and rights.token==b.token and rights.driver==b.driver and now<rights.untilAt and rights.tag==trackTag(s)
+  end
+  local function execute(op,wire,requester)
+    if requester and not HUD.onBoard(requester) then return end
+    if (op==3 or op==4 or (op==1 and wire:sub(1,6)=='!seek:')) and requester~=HUD.dj then return end
     local s=streams[0]
     if op==1 then
+      local tag,ms=wire:match('^!seek:(%d+):(%d+)$')
+      if tag then
+        if s and s.seekable and s.dur and tag==trackTag(s) and #ms<=10 then seekOwn(tonumber(ms)/1000,requester) end
+        return
+      end
       local url=HUD.expandUrl(wire)
-      if validUrl(url) and HUD.wireUrl(url) then playLink(url) end
+      if validUrl(url) and HUD.wireUrl(url) then playLink(url,requester) end
     elseif op==2 then
       if s then pauseOwn() elseif resumeUrl then playLink(resumeUrl) end
     elseif op==3 or op==4 then
-      if s and s.seekable and s.dur then seekOwn(streamPosition(s)+(op==3 and -15 or 15)) end
+      local delta=op==3 and -15 or 15
+      if s and s.seekable and s.dur then seekOwn(streamPosition(s)+delta,requester)
+      elseif not s and resumeDur then resumePos=math.max(0,math.min(resumeDur-1,(resumePos or 0)+delta)) end
     end
   end
   local lastMask,refresh='',0
@@ -1876,6 +2046,11 @@ local ok,why=pcall(function()
       end
     end
     if not HUD.cabin then
+      rights=nil
+      if now-seen>2 and HUD.dj then
+        if streams[0] then stopOwn(true) end
+        HUD.dj,resumeUrl,resumePos,resumeDur=nil,nil,nil,nil
+      end
       if HUD.private then
         HUD.pending=nil
         if streams[0] then stopOwn(true) end
@@ -1887,8 +2062,17 @@ local ok,why=pcall(function()
     end
     if b.seat>0 then
       if streams[0] then stopOwn(true) end
-      HUD.pending=nil HUD.private=false
+      HUD.pending=nil HUD.private=false HUD.dj=nil
     else
+      if HUD.dj and not HUD.onBoard(HUD.dj) then
+        if streams[0] then stopOwn(true) end
+        HUD.dj,resumeUrl,resumePos,resumeDur=nil,nil,nil,nil
+      end
+      local song=streams[0]
+      if grant and HUD.dj and song and now>=(HUD.nextRights or 0) then
+        HUD.nextRights=now+2
+        pcall(grant,{tag=trackTag(song),driver=b.driver},false,HUD.dj)
+      end
       local private=b.share==0
       local mask=table.concat({b.u1,b.u2,b.u3,b.u4},'/')
       if private~=not not HUD.private then
@@ -1902,7 +2086,7 @@ local ok,why=pcall(function()
     end
     if last~=b.rxid then
       last=b.rxid
-      if b.host==0 and b.seat==0 and b.allow==1 and b.mask>0 then execute(b.rx,b.rxwire) end
+      if b.host==0 and b.seat==0 and b.allow==1 and b.mask>0 then execute(b.rx,b.rxwire,b.rxarg) end
     end
   end
   local function command(op,arg,url)
@@ -1913,11 +2097,26 @@ local ok,why=pcall(function()
       wire=HUD.wireUrl(url)
       if not wire then notify('Link too long to share') return end
     end
-    if op<10 and b.seat==0 then execute(op,wire) return end
+    if (op==3 or op==4) and not HUD.canSeek(streams[b.host]) then
+      notify('Only the person who started this song can seek.') return
+    end
+    if op<10 and b.allow~=1 then return end
+    if op<10 and b.seat==0 then
+      execute(op,wire) return
+    end
 
     b.ticket=b.token b.cmd=op b.arg=arg or 0 b.wire=wire b.seq=(b.seq+1)%10000000
   end
   HUD.route=command
+  function HUD.cabinSeek(s,t)
+    if not s or s~=streams[b.host] or not s.seekable or not s.dur then return end
+    if not HUD.canSeek(s) then return end
+    if b.seat==0 then seekOwn(t) return end
+    if b.allow~=1 then return end
+    b.ticket,b.cmd,b.arg=b.token,1,0
+    b.wire='!seek:'..trackTag(s)..':'..math.floor(math.max(0,math.min(s.dur,t))*1000)
+    b.seq=(b.seq+1)%10000000
+  end
   local function occupied(n)
     return n==0 or math.floor(b.mask/2^(n-1))%2==1
   end
@@ -1951,6 +2150,26 @@ local ok,why=pcall(function()
     for n=2,4 do seat(n,n-2,1) end
     ui.setCursor(vec2(IX,y+2*size+14))
     textRow('Grey = free    /    Red = taken',COL.dim,ui.Font.Small)
+    if b.seat==0 and b.mask>0 then
+      if b.stopped==1 then
+        for n=1,4 do
+          local id=b['u'..n]
+          if id>=0 then
+            local key=n*256+id
+            local confirm=HUD.kickKey==key and now<(HUD.kickUntil or 0) and HUD.kickToken==b.token
+            local name='ID '..id
+            for j=1,ac.getSim().carsCount-1 do
+              local c=ac.getCar(j)
+              if c and c.isConnected and c.sessionID==id then name=driverName(j) break end
+            end
+            if button('##kick'..key,(confirm and 'Confirm kick' or 'Kick')..'  /  '..names[n]..'  /  '..name,IX,IW,26,'danger') then
+              if confirm then command(14,key) HUD.kickKey=nil
+              else HUD.kickKey,HUD.kickUntil,HUD.kickToken=key,now+3,b.token end
+            end
+          end
+        end
+      else HUD.kickKey=nil textRow('Stop to remove passengers.',COL.dim,ui.Font.Small) end
+    end
     if b.seat>0 then
       textRow(b.stopped==1 and 'Select an empty seat' or 'Seat changes at a stop only',COL.text,ui.Font.Small)
       local function adjust(title,id,value,limit)
@@ -1969,9 +2188,27 @@ local ok,why=pcall(function()
     cardBegin('imcStereo','CABIN MUSIC',s and fmtTime(streamPosition(s)) or 'IDLE',T_ACC)
     textRow(driverName(b.host),COL.dim,ui.Font.Small)
     textRow(s and trackName(s.url) or 'Paused or idle',COL.text)
+    local paused=not s and b.seat==0 and resumeUrl and resumeDur and resumeUrl
+    local track=s or paused
+    local dur=s and s.seekable and s.dur or paused and resumeDur
+    local position=s and streamPosition(s) or resumePos or 0
+    local y=ui.getCursorY()
+    local f,drag,released=HUD.seekBar('##cabSeek',dur and math.min(1,math.max(0,position/dur)) or 0,
+      IX,y,IW,dur and HUD.canSeek(s))
+    ui.setCursor(vec2(IX,y+23))
+    if dur then
+      textRow(fmtTime(f*dur)..' / '..fmtTime(dur),drag and ACC or COL.dim,ui.Font.Small)
+      if released and HUD.dragTrack==track then
+        if paused then resumePos=math.min(released*dur,math.max(0,dur-1))
+        else HUD.cabinSeek(s,released*dur) end
+      end
+    end
+    if dur and not HUD.canSeek(s) then textRow('Seek locked to the song starter',COL.dim,ui.Font.Small) end
+    if drag and not HUD.dragTrack then HUD.dragTrack=track elseif not drag then HUD.dragTrack=nil end
     local rv, rvActive, rvDone = slider('##reverb54', HUD.rv.amount, 0, 100,
       function(x) return 'Cabin reverb  ' .. math.floor(x + 0.5) .. '%' end, IX, IW, T_ACC)
     if rvDone then HUD.rv.set(rv) elseif rvActive then HUD.rv.amount = math.floor(rv + 0.5) end -- save on release only
+    HUD.bassControl("cab")
     textRow(HUD.rv.label(s), COL.dim, ui.Font.Small)
     if button('##guest53','Share Music with Others   /   '..(b.share==1 and 'ON' or 'OFF'),IX,IW,27,'accent') then command(10,1-b.share) end
     do
@@ -1999,13 +2236,15 @@ local ok,why=pcall(function()
     end
     cardEnd()
     seats()
-    if #HUD.favs>0 then
-      cardBegin('imcSaved','MY SONGS')
-      for i,u in ipairs(HUD.favs) do
+    cardBegin('imcSaved','MY PLAYLIST')
+    HUD.listPicker('cab',IX,IW)
+    local first,last,results=HUD.pageRange('cab')
+    for row=first,last do
+        local i=results[row]
+        local u=HUD.favs[i]
         if button('##cabFav'..i,trackName(u),IX,IW,26,'normal') then command(1,0,u) end
-      end
-      cardEnd()
     end
+    cardEnd()
   end
 end)
 if not ok then ac.log('Optional IMC Cabin: '..tostring(why)) end
@@ -2186,8 +2425,8 @@ function HUD.draw(own)
     pos, dur = resumePos or 0, resumeDur
   end
   if dur then pos = math.max(0, math.min(pos, dur)) end
-  local f, dragging, rel = HUD.seekBar('##cm_seek', dur and pos / dur or 0, x0, barY, x1 - x0, dur ~= nil)
-  if rel and dur then
+  local f, dragging, rel = HUD.seekBar('##cm_seek', dur and pos / dur or 0, x0, barY, x1 - x0, dur ~= nil and HUD.driverSeek())
+  if rel and dur and HUD.driverSeek() then
     if own then seekOwn(rel * dur) else resumePos = rel * dur end
   end
   ui.pushFont(ui.Font.Small)
@@ -2437,6 +2676,8 @@ function HUD.addSong(text)
     return false
   end
   HUD.favs[#HUD.favs + 1] = u
+  HUD.query=""
+  HUD.page=math.ceil(#HUD.favs/15)
   HUD.dead[u] = nil
   HUD.editIdx = nil
   HUD.saveFavs()
@@ -2591,7 +2832,70 @@ function HUD.songRow(i, url, cur)
   return action
 end
 
+-- Keep original indices for edits, deletion and playback in filtered results.
+function HUD.fold(txt)
+  return (txt:lower():gsub('ي','ی'):gsub('ك','ک'):gsub('‌',' '):gsub('[_+%-]',' '):gsub('%s+',' '))
+end
+function HUD.filtered(query)
+  if HUD.results and HUD.query==query then return HUD.results end
+  if HUD.query~=query then HUD.page,HUD.editIdx,HUD.editFocus=1,nil,false end
+  HUD.query=query
+  local keys=HUD.searchKeys or {}
+  HUD.searchKeys=keys
+  local words,found={},{}
+  for w in HUD.fold(query):gmatch('%S+') do words[#words+1]=w end
+  for i,u in ipairs(HUD.favs) do
+    local include=true
+    if #words>0 then
+      if not keys[i] then keys[i]=HUD.fold(trackName(u)..' '..u) end
+      for _,w in ipairs(words) do if not keys[i]:find(w,1,true) then include=false break end end
+    end
+    if include then found[#found+1]=i end
+  end
+  HUD.results=found
+  return found
+end
+function HUD.pageRange(tag)
+  local top=ui.getCursorY()
+  local query,_,typing,h=HUD.urlInput('##find'..tag,HUD.query,IX,top,IW-58,6)
+  if query=='' and not typing then
+    ui.drawTextClipped('Search by name or link',vec2(IX+13,top),vec2(IX+IW-62,top+h),COL.dim,ALIGN_L,true)
+  end
+  ui.setCursor(vec2(IX,top))
+  if button('##clearFind'..tag,'Clear',IX+IW-53,53,h,'normal') then query='' end
+  ui.setCursor(vec2(IX,top+h+5))
+  local results=HUD.filtered(query)
+  if #results==0 then textRow(#HUD.favs>0 and 'No matches' or 'Playlist empty',COL.dim,ui.Font.Small)
+  elseif query~='' then textRow(#results..' / '..#HUD.favs..' songs',COL.dim,ui.Font.Small) end
+  local pages=math.max(1,math.ceil(#results/15))
+  HUD.page=math.min(HUD.page,pages)
+  if pages>1 then
+    local y=ui.getCursorY()
+    if button('##back'..tag,'<',IX,40,24,'normal') then HUD.page=math.max(1,HUD.page-1) HUD.editIdx=nil end
+    ui.setCursor(vec2(IX,y))
+    if button('##forward'..tag,'>',IX+IW-40,40,24,'normal') then HUD.page=math.min(pages,HUD.page+1) HUD.editIdx=nil end
+    ui.drawTextClipped('Page '..HUD.page..' / '..pages,vec2(IX+42,y),vec2(IX+IW-42,y+24),COL.dim,ALIGN_C,true)
+    ui.setCursor(vec2(IX,y+29))
+  end
+  return (HUD.page-1)*15+1,math.min(#results,HUD.page*15),results
+end
+
 local function drawSongsTab()
+  cardBegin('lists','PLAYLISTS',#HUD.favs..' / '..HUD.max,T_ACC)
+  local id=HUD.listPicker('songs',IX,IW)
+  gap(4)
+  ui.setCursorX(IX) ui.setNextItemWidth(IW)
+  HUD.listName=ui.inputText('##listname',HUD.listName) or HUD.listName
+  textRow('Enter a name to create or rename a playlist.',COL.dim,ui.Font.Small,17)
+  local y,w=ui.getCursorY(),(IW-6)/2
+  if button('##newList','Create',IX,w,26,'accent') then HUD.nameList(true) end
+  ui.setCursor(vec2(IX,y))
+  if button('##renameList','Rename',IX+w+6,w,26,'normal') then HUD.nameList(false) end
+  ui.setCursor(vec2(IX,y+30))
+  if id>1 and #HUD.favs==0 and button('##emptyList','Delete empty playlist',IX,IW,25,'danger') then HUD.removeEmpty() end
+  local current=HUD.riding() and streams[HUD.cabin.host] or streams[0]
+  if current and not HUD.favIndex(current.url) and button('##saveLive','Add playing song',IX,IW,25,'normal') then HUD.addSong(current.url) end
+  cardEnd()
   if LAY.hints then
     textRow('Click a song to play it. When a song ends, the next one plays.', COL.dim, ui.Font.Small, 16)
     textRow('Next / Previous use this list. Hover a song to edit or delete it.', COL.dim, ui.Font.Small, 16)
@@ -2632,7 +2936,9 @@ local function drawSongsTab()
   else
     local cur = HUD.current()
     local act, which
-    for i = 1, n do
+    local first,last,results=HUD.pageRange("songs")
+    for row=first,last do
+      local i=results[row]
       local a = HUD.songRow(i, HUD.favs[i], cur)
       if a and not act then act, which = a, i end
     end
@@ -2646,7 +2952,19 @@ local function drawSongsTab()
 end
 
 -- ── Settings tab
+function HUD.bassControl(id)
+  local v,active,done=slider('##bass21'..id,HUD.rv.bass,-6,24,
+    function(x) return string.format('Bass   %+.0f dB',x) end,IX,IW,T_ACC)
+  if active or done then HUD.rv.bass=math.floor(v+.5) end
+  if done then pcall(function() HUD.rv.store.bass=HUD.rv.bass end) end
+end
+
 local function drawSettingsTab()
+  cardBegin('bass21','BASS','LOCAL',T_ACC)
+  HUD.bassControl('settings')
+  textRow('Inside your car or cabin. Files up to 30 MB.',COL.dim,ui.Font.Small)
+  textRow('0 dB = neutral. Live radio is bypassed.',COL.dim,ui.Font.Small)
+  cardEnd()
   if LAY.hints then
     textRow('These settings are saved on your PC and only affect you.', COL.dim, ui.Font.Small, 16)
     gap(4)
@@ -2687,7 +3005,7 @@ local function drawSettingsTab()
       retrying = retrying or s.issue or s.balanceOnly
     end
   end
-  cardBegin('sound', '3D SOUND  v0.18', retrying and 'PAN' or active and '3D' or 'IDLE',
+  cardBegin('sound', '3D SOUND  v0.20', retrying and 'PAN' or active and '3D' or 'IDLE',
     retrying and T_WARN or active and T_OK or T_OFF)
   if toggle('##cm_mix', 'Cockpit louder, outside quieter', SND.mix, IX, IW) then
     SND.mix = not SND.mix
@@ -3079,7 +3397,7 @@ local okChat, errChat = pcall(function() ac.onChatMessage(function(message, send
   return true -- hide our own command text from the chat window
 end) end)
 if not okChat then ac.log('[CarMusic] could not hook the chat (chat commands are off): ' .. tostring(errChat)) end
-ac.log(string.format('[CarMusic] v0.18 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
+ac.log(string.format('[CarMusic] v0.21 loaded | network event: %s | chat commands: %s | menu hotkey: Ctrl+Shift+M | 3D sound: %s',
   okEv and 'ok' or 'FAILED', okChat and 'ok' or 'FAILED', 'preferred'))
 
 -- ───────────────────────────── main loop ─────────────────────────────
@@ -3089,8 +3407,11 @@ function script.update(dt)
   if HUD.pending and now - lastPlayAt >= 1 then -- a play that had to wait (see startOwn)
     local pd = HUD.pending
     HUD.pending = nil
-    startOwn(pd[1], pd[2])
+    HUD.startPending=true
+    startOwn(pd[1], pd[2], pd[3])
+    HUD.startPending=nil
   end
+  if HUD.unsupported and streams[0] then stopOwn(true) notify('Media Foundation is unavailable.') end
   if not HUD.riding() and uiTab=='cabin' then uiTab='music' end
   if HUD.pollKeys then pcall(HUD.pollKeys) end
   updateCamState()
@@ -3147,7 +3468,10 @@ function script.update(dt)
 
       if s.player and (muted or d > dropDist() or (not s.slotOn and (s.slotGain or 0) <= 0.01)) then
         destroyPlayer(s) -- too far / muted / faded out because other songs are closer: close the stream
-      elseif not s.player and s.slotOn and not s.dead and not muted and d <= preloadDist() and now >= (s.retryAt or 0)
+      elseif not s.player and s.slotOn and not s.dead and not muted and now >= (s.retryAt or 0)
+             and (HUD.mediaReady or now>10) and not HUD.unsupported
+             and (s.owner and d<=preloadDist() or d<=hearDist)
+             and (s.owner or (masterVolume>0 and (carGain[idx] or 1)>0 and now>=(s.openAfter or 0) and not HUD.deferred[idx]))
              and (s.owner or now - HUD.lastCreate >= CFG.createGap) then -- v0.13: one new stream per CFG.createGap
         HUD.lastCreate = now
         createPlayer(s) -- close enough: start buffering
@@ -3180,6 +3504,6 @@ function script.update(dt)
     HUD.gcFrames = HUD.gcFrames + 1
     local okG, done = pcall(collectgarbage, 'step', 120)
     if not okG or done then HUD.gcLeft = HUD.gcLeft - 1 end
-    if HUD.gcFrames > 600 then pcall(collectgarbage) HUD.gcLeft = 0 end -- safety net
+    if HUD.gcFrames > 600 then HUD.gcLeft = 0 end -- leave remaining work to incremental GC
   end
 end
